@@ -64,6 +64,7 @@ DEFAULT_SKIP_DIRS = {
     "wal",
     "session_projcache",
     "attachments",
+    "integrations",
 }
 
 # Heavy immutable runtime directories: kept as empty stubs in base.dsh and
@@ -413,9 +414,9 @@ class SecretCollector:
             new_dict: dict[Any, Any] = {}
             for k, v in obj.items():
                 k_str = str(k)
-                # Drop host browser-session grant record so dsh web generates a fresh
-                # valid 32-byte base64url signing secret per ephemeral sandbox.
-                if k_str == "client-connection/browser-session":
+                # Drop host browser-session grant & host IM bot credentials so the sandbox
+                # generates its own browser auth secret and uses independent ~/.dsh-sandbox/integrations.
+                if k_str.endswith("/browser-session") or k_str.startswith(("DSH_FEISHU_", "DSH_WEIXIN_")):
                     changed = True
                     continue
                 next_hint = f"{context_hint} {k_str}".strip()
@@ -809,6 +810,44 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def disable_sandbox_plugins_in_cordis(base_dir: Path) -> None:
+    """Optionally disable plugins listed in DSH_SANDBOX_DISABLE_PLUGINS ONLY in base.dsh."""
+    raw_list = os.environ.get("DSH_SANDBOX_DISABLE_PLUGINS", "")
+    plugin_ids = [p.strip() for p in re.split(r"[,:\s]+", raw_list) if p.strip()]
+    if not plugin_ids or yaml is None:
+        return
+
+    for patch_file in base_dir.glob("profiles/*/cordis.patch.yml"):
+        if not patch_file.is_file() or patch_file.is_symlink():
+            continue
+        try:
+            data = yaml.safe_load(patch_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, list):
+            continue
+
+        existing_by_id = {
+            item.get("id"): item
+            for item in data
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+        changed = False
+        for pid in plugin_ids:
+            if pid in existing_by_id:
+                if existing_by_id[pid].get("disabled") is not True:
+                    existing_by_id[pid]["disabled"] = True
+                    changed = True
+            else:
+                data.append({"id": pid, "disabled": True})
+                changed = True
+        if changed:
+            patch_file.write_text(
+                yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+                encoding="utf-8",
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
 
@@ -832,6 +871,7 @@ def main(argv: list[str] | None = None) -> int:
     collector.ro_overlay_dirs = ro_overlays
     collector.collect_from_env()
     sanitize_tree(dst, collector)
+    disable_sandbox_plugins_in_cordis(dst)
 
     payload = collector.to_payload()
     # Emit JSON ONLY to stdout so parent script can pipe directly into mitmproxy memory

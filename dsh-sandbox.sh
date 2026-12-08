@@ -6,6 +6,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 SANITIZE_PY="${SCRIPT_DIR}/sanitize_dsh.py"
 INJECT_PY="${SCRIPT_DIR}/inject_key.py"
 
+# Avoid getcwd warnings if caller's CWD was deleted or is unreadable by dshbox
+cd /tmp 2>/dev/null || true
+
 # Ensure ~/.local/bin is in PATH (for dsh, pipx/mitmdump, node symlinks)
 case ":${PATH}:" in
   *":${HOME}/.local/bin:"*) ;;
@@ -15,6 +18,7 @@ esac
 DSH_SOURCE_DIR="${DSH_SOURCE_DIR:-${HOME}/.dsh}"
 SANDBOX_ROOT="${DSH_SANDBOX_ROOT:-${HOME}/.dsh-sandbox}"
 BASE_DSH_DIR="${SANDBOX_ROOT}/base.dsh"
+INTEGRATIONS_DIR="${SANDBOX_ROOT}/integrations"
 RUNS_DIR="${SANDBOX_ROOT}/runs"
 STATE_DIR="${SANDBOX_ROOT}/state"
 LOGS_DIR="${SANDBOX_ROOT}/logs"
@@ -86,7 +90,7 @@ DEFAULT_API_KEY_VARS=(
 )
 
 ensure_dirs() {
-  mkdir -p "$SANDBOX_ROOT" "$RUNS_DIR" "$STATE_DIR" "$LOGS_DIR" "$CERTS_DIR"
+  mkdir -p "$SANDBOX_ROOT" "$INTEGRATIONS_DIR" "$RUNS_DIR" "$STATE_DIR" "$LOGS_DIR" "$CERTS_DIR"
   chmod 700 "$STATE_DIR" "$LOGS_DIR" 2>/dev/null || true
   if [[ "$DSH_ENFORCE_IPTABLES" != "1" ]] || ! id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
     chmod 700 "$SANDBOX_ROOT" "$CERTS_DIR" 2>/dev/null || true
@@ -742,13 +746,15 @@ cmd_start() {
   if [[ -d "$BASE_DSH_DIR" ]]; then
     cp -a "${BASE_DSH_DIR}/." "$EPHEMERAL_DSH/" 2>/dev/null || true
   fi
+  mkdir -p "${EPHEMERAL_DSH}/integrations"
   python3 "$SANITIZE_PY" --apply-task-id "$EPHEMERAL_DSH" "$task_id"
 
-  # Grant per-task RW ACLs on workspace and transfer full ownership of EPHEMERAL_DSH to dshbox
+  # Grant per-task RW ACLs on workspace & independent sandbox integrations, and chown EPHEMERAL_DSH to dshbox
   if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
     local caller_user="${USER:-$(id -un)}"
     setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${RUNS_DIR}/${task_id}"
     setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$workspace_dir"
+    setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$INTEGRATIONS_DIR"
     if [[ -x /usr/local/sbin/dsh-sandbox-ephemeral ]]; then
       sudo -n /usr/local/sbin/dsh-sandbox-ephemeral chown "$EPHEMERAL_DSH"
     else
@@ -852,9 +858,10 @@ cmd_start() {
     fi
   done
 
-  # Mount ephemeral writable .dsh and persistent per-task /workspace
+  # Mount ephemeral writable .dsh, independent sandbox integrations (IM/Feishu/Weixin), and persistent /workspace
   bwrap_args+=(
     --bind "$EPHEMERAL_DSH" "${HOME}/.dsh"
+    --bind "$INTEGRATIONS_DIR" "${HOME}/.dsh/integrations"
     --bind "$workspace_dir" /workspace
     --chdir /workspace
   )
