@@ -73,11 +73,11 @@ dsh-sandbox build codex            # 构建 codex 沙箱镜像
 dsh-sandbox build unsafe           # 构建通用安全测试/高危命令沙箱镜像
 dsh-sandbox build all              # 一次性构建全部 Profile
 
-# 启动不同 Profile
-dsh-sandbox start ucloud                        # 默认 dsh（后台常驻 Web UI）
-dsh-sandbox start dev --profile codex           # 在 gVisor 沙箱中运行 codex（自动走 18090 LLM 网关）
-dsh-sandbox start lab --profile unsafe          # 进入高危测试交互式 Bash（流量全走 mitmproxy/Caido）
-dsh-sandbox start lab --profile unsafe -- nmap -sV example.com
+# 启动不同 Profile（全部默认后台常驻，自带浏览器 Web UI + 随机认证链接）
+dsh-sandbox start ucloud                        # 默认 dsh（Web UI: http://<IP>:19100/?token=...）
+dsh-sandbox start dev --profile codex           # Codex Web 终端（ttyd+tmux: http://<IP>:191xx/t/<token>/，自动走 18090 LLM 网关）
+dsh-sandbox start lab --profile unsafe          # Unsafe Web 终端（ttyd+tmux: http://<IP>:191xx/t/<token>/，流量全走 mitmproxy/Caido）
+dsh-sandbox start lab --profile unsafe -- nmap -sV example.com   # 前台单次执行命令
 ```
 
 > 扩展新工具（如 `claude-code`、`opencode` 等）：只需新建 `images/<name>/Dockerfile`（`FROM dsh-sandbox-base:latest`）和 `images/<name>/hook.sh`，然后 `dsh-sandbox build <name>` + `dsh-sandbox start <task> --profile <name>` 即可。

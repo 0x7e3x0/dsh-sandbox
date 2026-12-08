@@ -1214,7 +1214,7 @@ run_docker_sandbox() {
   done
 
   log_info "Runtime:   Docker (profile=${task_profile}, image=${task_image}, runtime=${DSH_DOCKER_RUNTIME:-runc}, read-only, --internal ${DSH_DOCKER_BRIDGE}, icc=false, cap-drop=ALL)"
-  if [[ "$task_profile" == "dsh" ]]; then
+  if [[ "$task_profile" != "base" ]]; then
     log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
   fi
   log_info "Workspace: ${workspace_dir} -> /workspace"
@@ -1222,13 +1222,13 @@ run_docker_sandbox() {
   append_run_record "start" "$task_id" "$$" "$workspace_dir" "docker:${cname}:${task_profile}" "true" "0" "$task_port"
 
   set +e
-  if [[ ${#extra_cmd[@]} -gt 0 || "$task_profile" != "dsh" ]]; then
+  if [[ ${#extra_cmd[@]} -gt 0 || "$task_profile" == "base" ]]; then
     local -a tty_flags=(-i)
     [[ -t 0 ]] && tty_flags+=(-t)
     docker run "${tty_flags[@]}" "${docker_args[@]}" "$task_image" "${extra_cmd[@]}"
     local rc=$?
   else
-    # Run dsh web container detached on --internal bridge, start TCP forwarder on host, stream logs & capture auth URL
+    # Run Web UI container (dsh / codex / unsafe) detached on --internal bridge, start TCP forwarder, capture auth URL
     local cid=""
     cid="$(docker run -d "${docker_args[@]}" "$task_image")"
     local rc=$?
@@ -1249,7 +1249,7 @@ from pathlib import Path
 
 auth_file = Path(sys.argv[1])
 web_host = sys.argv[2]
-pat = re.compile(r"(https?://)([^/\s:]+)(:[0-9]+[^\s]*(?:\?|&)token=[A-Za-z0-9._-]+)")
+pat = re.compile(r"(https?://)([^/\s:]+)(:[0-9]+(?:/t/[A-Za-z0-9._-]+/|[^\s]*(?:\?|&)token=[A-Za-z0-9._-]+))")
 try:
     for line in sys.stdin:
         sys.stdout.write(line)
@@ -1371,7 +1371,7 @@ cmd_start() {
     task_profile="${task_profile:-$DSH_DEFAULT_PROFILE}"
   fi
   printf '%s\n' "$task_profile" > "$profile_file"
-  if [[ "$task_profile" != "dsh" ]]; then
+  if [[ "$task_profile" == "base" ]]; then
     foreground=1
   fi
   local task_image

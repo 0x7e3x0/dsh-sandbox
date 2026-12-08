@@ -8,7 +8,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     nmap \
     socat \
     tcpdump \
-    tmux \
     vim-tiny \
     whois \
   && rm -rf /var/lib/apt/lists/*

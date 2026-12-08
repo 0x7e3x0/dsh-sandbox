@@ -22,7 +22,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     ripgrep \
     tini \
+    tmux \
   && rm -rf /var/lib/apt/lists/*
+
+# Install static ttyd Web Terminal (for browser Web UI on codex / unsafe / CLI profiles)
+ARG TTYD_VERSION=1.7.7
+RUN ARCH="$(uname -m)" \
+  && curl -fsSL -o /usr/local/bin/ttyd "https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/ttyd.${ARCH}" \
+  && chmod +x /usr/local/bin/ttyd
 
 # Wrap chromium with --no-sandbox --disable-dev-shm-usage for --cap-drop=ALL / gVisor runsc
 RUN printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' > /usr/local/bin/chromium \
