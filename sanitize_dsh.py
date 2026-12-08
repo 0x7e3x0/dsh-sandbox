@@ -844,12 +844,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def disable_sandbox_plugins_in_cordis(base_dir: Path) -> None:
-    """Disable plugins listed in DSH_SANDBOX_DISABLE_PLUGINS ONLY in base.dsh (default: deepseek-official)."""
-    raw_list = os.environ.get("DSH_SANDBOX_DISABLE_PLUGINS", "llm-deepseek,llm-deepseek-account")
-    plugin_ids = [p.strip() for p in re.split(r"[,:\s]+", raw_list) if p.strip()]
-    if not plugin_ids or yaml is None:
+DEFAULT_STRIP_MODEL_ENTRIES = {
+    "llm-pi-ai",
+    "agent-default-model",
+}
+
+
+def sanitize_cordis_models_and_plugins(base_dir: Path) -> None:
+    """
+    Do NOT inherit host model configs into the sandbox (unless DSH_INHERIT_MODELS=1).
+    Strips host model provider entries (llm-pi-ai, agent-default-model) and disables
+    built-in deepseek-official plugins (llm-deepseek, llm-deepseek-account) ONLY in base.dsh.
+    """
+    if yaml is None:
         return
+
+    inherit_models = os.environ.get("DSH_INHERIT_MODELS", "0") == "1"
+    raw_disable = os.environ.get("DSH_SANDBOX_DISABLE_PLUGINS", "llm-deepseek,llm-deepseek-account")
+    disable_ids = [p.strip() for p in re.split(r"[,:\s]+", raw_disable) if p.strip()]
 
     for patch_file in base_dir.glob("profiles/*/cordis.patch.yml"):
         if not patch_file.is_file() or patch_file.is_symlink():
@@ -861,25 +873,40 @@ def disable_sandbox_plugins_in_cordis(base_dir: Path) -> None:
         if not isinstance(data, list):
             continue
 
-        existing_by_id = {
-            item.get("id"): item
-            for item in data
-            if isinstance(item, dict) and isinstance(item.get("id"), str)
-        }
-        changed = False
-        for pid in plugin_ids:
-            if pid in existing_by_id:
-                if existing_by_id[pid].get("disabled") is not True:
-                    existing_by_id[pid]["disabled"] = True
-                    changed = True
-            else:
-                data.append({"id": pid, "disabled": True})
-                changed = True
-        if changed:
-            patch_file.write_text(
-                yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
-                encoding="utf-8",
-            )
+        new_data: list[Any] = []
+        seen_ids: set[str] = set()
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                pid = item["id"]
+                if not inherit_models and pid in DEFAULT_STRIP_MODEL_ENTRIES:
+                    continue
+                if pid in disable_ids:
+                    new_data.append({"id": pid, "disabled": True})
+                    seen_ids.add(pid)
+                    continue
+                seen_ids.add(pid)
+            new_data.append(item)
+
+        for pid in disable_ids:
+            if pid not in seen_ids:
+                new_data.append({"id": pid, "disabled": True})
+
+        patch_file.write_text(
+            yaml.safe_dump(new_data, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+
+
+def clear_inherited_credentials(base_dir: Path) -> None:
+    """Clear host credential refs & records in base.dsh/.credentials.yaml when DSH_INHERIT_MODELS=0."""
+    if os.environ.get("DSH_INHERIT_MODELS", "0") == "1" or yaml is None:
+        return
+    cred_file = base_dir / ".credentials.yaml"
+    if cred_file.is_file() and not cred_file.is_symlink():
+        cred_file.write_text(
+            yaml.safe_dump({"version": 1, "records": {}, "refs": {}}, sort_keys=False),
+            encoding="utf-8",
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -901,11 +928,33 @@ def main(argv: list[str] | None = None) -> int:
     skip_dirs = build_skip_dirs()
     ro_overlays = copy_dsh_readonly(src, dst, skip_dirs)
 
+    inherit_models = os.environ.get("DSH_INHERIT_MODELS", "0") == "1"
+    sanitize_cordis_models_and_plugins(dst)
+    clear_inherited_credentials(dst)
+
     collector = SecretCollector(placeholder=args.placeholder)
     collector.ro_overlay_dirs = ro_overlays
-    collector.collect_from_env()
+    if inherit_models:
+        collector.collect_from_env()
     sanitize_tree(dst, collector)
-    disable_sandbox_plugins_in_cordis(dst)
+
+    # Load optional sandbox-only keys from ~/.dsh-sandbox/sandbox.env (read-only, never written into base.dsh)
+    sandbox_env_file = dst.parent / "sandbox.env"
+    if sandbox_env_file.is_file() and not sandbox_env_file.is_symlink():
+        try:
+            for line in sandbox_env_file.read_text(encoding="utf-8").splitlines():
+                m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['\"]?(.+?)['\"]?\s*(?:#.*)?$", line)
+                if not m:
+                    continue
+                k, v = m.group(1), m.group(2).strip()
+                if URL_FIELD_RE.match(k):
+                    collector.register_host(extract_host(v))
+                elif (is_secret_field_name(k) or ENV_KEY_NAME_RE.match(k.upper())) and is_real_secret(v):
+                    collector.register_key(v, infer_host_from_context(k), key_name=k)
+                    if ENV_KEY_NAME_RE.match(k.upper()):
+                        collector.env_key_names.add(k.upper())
+        except OSError:
+            pass
 
     payload = collector.to_payload()
     # Emit JSON ONLY to stdout so parent script can pipe directly into mitmproxy memory
