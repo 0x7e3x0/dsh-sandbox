@@ -36,7 +36,15 @@ DSH_CPU_QUOTA="${DSH_CPU_QUOTA:-150%}"
 DSH_TASKS_MAX="${DSH_TASKS_MAX:-128}"
 
 # Fixed sandbox port range (pinned per task_id in runs/<task_id>/port)
-DSH_WEB_HOST="${DSH_WEB_HOST:-127.0.0.1}"
+if [[ -z "${DSH_WEB_HOST:-}" ]]; then
+  _detected_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  if [[ -n "$_detected_ip" && "$_detected_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    DSH_WEB_HOST="$_detected_ip"
+  else
+    DSH_WEB_HOST="127.0.0.1"
+  fi
+  unset _detected_ip
+fi
 DSH_PORT_START="${DSH_PORT_START:-19100}"
 DSH_PORT_END="${DSH_PORT_END:-19199}"
 
