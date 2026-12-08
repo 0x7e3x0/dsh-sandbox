@@ -995,7 +995,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     new_api_models = [m.strip() for m in re.split(r"[,;\s]+", raw_models) if m.strip()]
 
-    sanitize_cordis_models_and_plugins(dst, new_api_base_url, new_api_models)
+    llm_gw_url = os.environ.get("DSH_LLM_GW_URL", "").strip()
+    sandbox_base_url = llm_gw_url or new_api_base_url
+    sanitize_cordis_models_and_plugins(dst, sandbox_base_url, new_api_models)
     clear_inherited_credentials(dst, args.placeholder)
 
     collector = SecretCollector(placeholder=args.placeholder)
@@ -1008,6 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
     sanitize_tree(dst, collector)
 
     # Load sandbox-only keys from ~/.dsh-sandbox/sandbox.env (in-memory only, never written to base.dsh)
+    new_api_real_key = ""
     for k, v in sandbox_env.items():
         if URL_FIELD_RE.match(k):
             collector.register_host(extract_host(v))
@@ -1015,6 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
             target_host = None
             if k.upper() in ("NEW_API_API_KEY", "NEW_API_KEY", "SANDBOX_NEW_API_KEY"):
                 target_host = new_api_authority
+                new_api_real_key = v
             if not target_host:
                 target_host = infer_host_from_context(k) or new_api_authority
             collector.register_key(v, target_host, key_name=k)
@@ -1022,6 +1026,10 @@ def main(argv: list[str] | None = None) -> int:
                 collector.env_key_names.add(k.upper())
 
     payload = collector.to_payload()
+    payload["llm_gateway"] = {
+        "upstream_base": new_api_base_url,
+        "api_key": new_api_real_key,
+    }
     # Emit JSON ONLY to stdout so parent script can pipe directly into mitmproxy memory
     sys.stdout.write(json.dumps(payload, ensure_ascii=False))
     sys.stdout.flush()

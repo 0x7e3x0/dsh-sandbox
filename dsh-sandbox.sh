@@ -64,6 +64,10 @@ DSH_DOCKER_SUBNET="${DSH_DOCKER_SUBNET:-172.30.200.0/24}"
 DSH_DOCKER_GATEWAY="${DSH_DOCKER_GATEWAY:-172.30.200.1}"
 DSH_DOCKER_SHM_SIZE="${DSH_DOCKER_SHM_SIZE:-512m}"
 TCP_FORWARDER_PY="${SCRIPT_DIR}/docker/tcp_forwarder.py"
+LLM_GW_PY="${SCRIPT_DIR}/llm_gateway.py"
+DSH_LLM_GW_PORT="${DSH_LLM_GW_PORT:-18090}"
+LLM_GW_PID_FILE="${STATE_DIR}/llm-gw.pid"
+LLM_GW_LOG_FILE="${LOGS_DIR}/llm-gateway.log"
 
 MITM_HOST="${DSH_MITM_HOST:-${DSH_DOCKER_GATEWAY}}"
 if [[ "$MITM_HOST" == "127.0.0.1" ]]; then
@@ -104,9 +108,9 @@ MITM_WEB_HOST="${DSH_MITM_WEB_HOST:-${DSH_WEB_HOST}}"
 # Mandatory Docker bridge host-INPUT firewall enforcement (fail-closed by default)
 DSH_ENFORCE_IPTABLES="${DSH_ENFORCE_IPTABLES:-1}"
 
-# mitmproxy egress blacklist: block all private/internal IPs except DSH_ALLOW_PRIVATE_HOSTS
+# mitmproxy egress blacklist: block ALL private/internal IPs (LLM uses dedicated bridge gateway on DSH_LLM_GW_PORT)
 DSH_BLOCK_PRIVATE_IPS="${DSH_BLOCK_PRIVATE_IPS:-1}"
-DSH_ALLOW_PRIVATE_HOSTS="${DSH_ALLOW_PRIVATE_HOSTS:-192.168.123.201:3000}"
+DSH_ALLOW_PRIVATE_HOSTS="${DSH_ALLOW_PRIVATE_HOSTS:-}"
 DSH_BLOCKED_HOSTS="${DSH_BLOCKED_HOSTS:-}"
 
 # Persist per-task home/storages/sessions under runs/<task_id>/ (destroyed on delete)
@@ -182,6 +186,8 @@ DSH_DOCKER_GATEWAY="${DSH_DOCKER_GATEWAY}"
 DSH_DOCKER_SHM_SIZE="${DSH_DOCKER_SHM_SIZE}"
 DSH_MITM_HOST="${DSH_DOCKER_GATEWAY}"
 DSH_MITM_PORT="18080"
+# Docker 网桥专用 LLM 反代网关端口（模型流量直达 new-api，不污染 Caido 且彻底隐藏内网 IP）
+DSH_LLM_GW_PORT="18090"
 # 串联上游抓包工具（如 Caido: http://127.0.0.1:18082；留空则直连目标）
 DSH_MITM_UPSTREAM=""
 # 串联本机自签 CA 的抓包工具（如 Caido/Burp）时跳过上游证书校验 (1=跳过, 0=严格校验)
@@ -211,8 +217,8 @@ DSH_TASKS_MAX="256"
 DSH_ENFORCE_IPTABLES="1"
 # 禁止 mitmproxy 访问所有内网/环回/私有地址（含 DNS 解析到内网 IP 的域名）
 DSH_BLOCK_PRIVATE_IPS="1"
-# 允许代理放行的内网例外 IP/域名（逗号分隔，建议精确到 host:port 防跳板绕过）
-DSH_ALLOW_PRIVATE_HOSTS="192.168.123.201:3000"
+# 允许代理放行的内网例外 IP/域名（留空=100% 零例外封死所有内网 IP）
+DSH_ALLOW_PRIVATE_HOSTS=""
 # 额外禁止访问的黑名单（逗号分隔，支持域名、*.通配、IP、CIDR）
 DSH_BLOCKED_HOSTS=""
 EOF
@@ -285,13 +291,15 @@ cmd_setup_firewall() {
 set -euo pipefail
 BRIDGE="${DSH_DOCKER_BRIDGE}"
 MITM_PORT="${MITM_PORT}"
+LLM_GW_PORT="${DSH_LLM_GW_PORT}"
 
-# Docker internal bridge (${DSH_DOCKER_BRIDGE}): container -> host ONLY allowed to MITM_PORT
+# Docker internal bridge (${DSH_DOCKER_BRIDGE}): container -> host ONLY allowed to MITM_PORT and LLM_GW_PORT
 /usr/sbin/iptables -N DSH_DOCKER_IN 2>/dev/null || /usr/sbin/iptables -F DSH_DOCKER_IN
 /usr/sbin/iptables -C INPUT -i "\$BRIDGE" -j DSH_DOCKER_IN 2>/dev/null \
   || /usr/sbin/iptables -I INPUT 1 -i "\$BRIDGE" -j DSH_DOCKER_IN
 /usr/sbin/iptables -A DSH_DOCKER_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 /usr/sbin/iptables -A DSH_DOCKER_IN -p tcp --dport "\$MITM_PORT" -j ACCEPT
+/usr/sbin/iptables -A DSH_DOCKER_IN -p tcp --dport "\$LLM_GW_PORT" -j ACCEPT
 /usr/sbin/iptables -A DSH_DOCKER_IN -j DROP
 
 # IPv6: drop all container -> host traffic on internal bridge
@@ -560,7 +568,25 @@ cmd_stop_mitm() {
   fi
 
   rm -f "$MITM_PID_FILE" "${STATE_DIR}/mitm-web-url"
+  stop_llm_gateway
   write_mitm_state "stopped" "" "$(utc_now)" "0" "0" "0" "[]"
+}
+
+stop_llm_gateway() {
+  if [[ -f "$LLM_GW_PID_FILE" ]]; then
+    local gpid
+    gpid="$(cat "$LLM_GW_PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$gpid" && "$gpid" =~ ^[0-9]+$ ]] && kill -0 "$gpid" 2>/dev/null; then
+      kill -TERM "$gpid" 2>/dev/null || true
+      local i
+      for ((i = 0; i < 15; i++)); do
+        kill -0 "$gpid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -0 "$gpid" 2>/dev/null && kill -KILL "$gpid" 2>/dev/null || true
+    fi
+    rm -f "$LLM_GW_PID_FILE"
+  fi
 }
 
 ensure_docker_network() {
@@ -611,8 +637,9 @@ cmd_sync() {
   ensure_docker_network
 
   log_info "Read-only syncing ${DSH_SOURCE_DIR} -> ${BASE_DSH_DIR} (source will NEVER be modified)..."
+  local llm_gw_url="http://${DSH_DOCKER_GATEWAY}:${DSH_LLM_GW_PORT}/v1"
   local secrets_json
-  secrets_json="$(python3 "$SANITIZE_PY" --source "$DSH_SOURCE_DIR" --dest "$BASE_DSH_DIR")"
+  secrets_json="$(DSH_LLM_GW_URL="$llm_gw_url" python3 "$SANITIZE_PY" --source "$DSH_SOURCE_DIR" --dest "$BASE_DSH_DIR")"
 
   # Extract ONLY non-secret summary metadata via stdin (never argv or disk)
   local meta_lines
@@ -711,6 +738,27 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
         >> "$MITM_LOG_FILE" 2>&1 &
     echo "$!" > "$MITM_PID_FILE"
   )
+
+  # Start dedicated Docker-bridge LLM reverse proxy (172.30.200.1:18090) via anonymous pipe FD 3
+  stop_llm_gateway
+  if [[ -r "$LLM_GW_PY" ]]; then
+    local llm_gw_json
+    llm_gw_json="$(printf '%s' "$secrets_json" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("llm_gateway") or {}))')"
+    (
+      printf '%s' "$llm_gw_json"
+    ) | (
+      exec 3<&0 </dev/null
+      PYTHONUNBUFFERED=1 \
+      DSH_LLM_GW_FD=3 \
+      DSH_LLM_GW_HOST="$DSH_DOCKER_GATEWAY" \
+      DSH_LLM_GW_PORT="$DSH_LLM_GW_PORT" \
+      DSH_MITM_AUDIT_LOG="$AUDIT_LOG_FILE" \
+        nohup python3 "$LLM_GW_PY" >> "$LLM_GW_LOG_FILE" 2>&1 &
+      echo "$!" > "$LLM_GW_PID_FILE"
+    )
+    unset llm_gw_json
+    log_info "LLM gateway ready on http://${DSH_DOCKER_GATEWAY}:${DSH_LLM_GW_PORT}/v1 (PID $(cat "$LLM_GW_PID_FILE"))"
+  fi
 
   # Scrub secret payload from shell memory immediately
   unset secrets_json
@@ -1005,8 +1053,8 @@ run_docker_sandbox() {
     -e "http_proxy=${proxy_url}"
     -e "https_proxy=${proxy_url}"
     -e "all_proxy=${proxy_url}"
-    -e "NO_PROXY=localhost,127.0.0.1"
-    -e "no_proxy=localhost,127.0.0.1"
+    -e "NO_PROXY=localhost,127.0.0.1,${DSH_DOCKER_GATEWAY}"
+    -e "no_proxy=localhost,127.0.0.1,${DSH_DOCKER_GATEWAY}"
     -e "SSL_CERT_FILE=${ca_in_sandbox}"
     -e "REQUESTS_CA_BUNDLE=${ca_in_sandbox}"
     -e "NODE_EXTRA_CA_CERTS=${ca_in_sandbox}"
