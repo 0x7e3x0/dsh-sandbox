@@ -631,6 +631,89 @@ validate_task_id() {
   fi
 }
 
+is_task_running() {
+  local task_id="$1"
+  local unit_safe
+  unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user is-active --quiet "dsh-sandbox-${unit_safe}.service" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  local pid_file="${RUNS_DIR}/${task_id}/sandbox.pid"
+  if [[ -f "$pid_file" ]]; then
+    local pid
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+cmd_stop() {
+  ensure_dirs
+  local task_id="${1:-}"
+  if [[ -z "$task_id" ]]; then
+    log_err "Usage: dsh-sandbox stop <task_id>"
+    return 1
+  fi
+  validate_task_id "$task_id"
+
+  local unit_safe
+  unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
+  local stopped=0
+
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user is-active --quiet "dsh-sandbox-${unit_safe}.service" 2>/dev/null; then
+      systemctl --user stop "dsh-sandbox-${unit_safe}.service" 2>/dev/null || true
+      stopped=1
+    fi
+    systemctl --user stop "dsh-sandbox-${unit_safe}-*.scope" 2>/dev/null || true
+  fi
+
+  local pid_file="${RUNS_DIR}/${task_id}/sandbox.pid"
+  if [[ -f "$pid_file" ]]; then
+    local pid
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      local i
+      for ((i = 0; i < 20; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+      stopped=1
+    fi
+    rm -f "$pid_file"
+  fi
+
+  rm -f "${RUNS_DIR}/${task_id}/auth-url" 2>/dev/null || true
+  if [[ "$stopped" -eq 1 ]]; then
+    log_info "Stopped sandbox '${task_id}' (workspace & pinned port preserved)."
+  else
+    log_info "Sandbox '${task_id}' is not running."
+  fi
+}
+
+cmd_logs() {
+  ensure_dirs
+  local task_id="${1:-}"
+  local lines="${2:-50}"
+  if [[ -z "$task_id" ]]; then
+    log_err "Usage: dsh-sandbox logs <task_id> [lines]"
+    return 1
+  fi
+  validate_task_id "$task_id"
+  local log_file="${RUNS_DIR}/${task_id}/sandbox.log"
+  if [[ -r "$log_file" ]]; then
+    tail -n "$lines" "$log_file"
+  else
+    log_info "No log file found for '${task_id}' at ${log_file}."
+  fi
+}
+
 cmd_start() {
   ensure_dirs
   require_cmd bwrap
@@ -638,10 +721,21 @@ cmd_start() {
 
   local task_id=""
   local requested_port="${DSH_WEB_PORT:-}"
+  local foreground=0
+  local is_daemon_worker=0
   local -a extra_cmd=()
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --fg|--foreground)
+        foreground=1
+        shift
+        ;;
+      --_daemon-worker)
+        is_daemon_worker=1
+        foreground=1
+        shift
+        ;;
       --port)
         if [[ $# -lt 2 ]]; then
           log_err "--port requires a port number"
@@ -657,6 +751,7 @@ cmd_start() {
       --)
         shift
         extra_cmd=("$@")
+        foreground=1
         break
         ;;
       -*)
@@ -669,6 +764,7 @@ cmd_start() {
           shift
         else
           extra_cmd=("$@")
+          foreground=1
           break
         fi
         ;;
@@ -683,14 +779,23 @@ cmd_start() {
   # Auto-sync if base.dsh missing or mitmdump not running
   if [[ ! -d "$BASE_DSH_DIR" ]] || ! is_mitm_running; then
     log_info "Sandbox base or mitmproxy not ready; running sync first..."
-    cmd_sync
+    cmd_sync || return 1
   fi
   if [[ ! -r "$CA_BUNDLE_FILE" ]]; then
-    build_ca_bundle
+    build_ca_bundle || return 1
   fi
 
   local workspace_dir="${RUNS_DIR}/${task_id}/workspace"
   mkdir -p "$workspace_dir"
+
+  # If default background dsh web mode and task is already running, show its live auth URL
+  if [[ "$foreground" -eq 0 && "$is_daemon_worker" -eq 0 ]]; then
+    if is_task_running "$task_id"; then
+      log_info "Sandbox '${task_id}' is already running in background!"
+      cmd_auth "$task_id"
+      return 0
+    fi
+  fi
 
   # Fail-closed check for mandatory iptables proxy enforcement
   local -a bwrap_exec=(/usr/bin/bwrap)
@@ -710,8 +815,71 @@ cmd_start() {
   fi
 
   # Pin or reuse fixed port from [DSH_PORT_START..DSH_PORT_END] (default 19100-19199)
-  local task_port
-  task_port="$(allocate_or_get_task_port "$task_id" "$requested_port")"
+  local task_port=""
+  if ! task_port="$(allocate_or_get_task_port "$task_id" "$requested_port")" || [[ -z "$task_port" ]]; then
+    log_err "Failed to allocate port for task '${task_id}'."
+    return 1
+  fi
+
+  # Background persistent daemon mode (default when launching dsh web without --fg / custom cmd)
+  if [[ "$foreground" -eq 0 && "$is_daemon_worker" -eq 0 ]]; then
+    local unit_safe
+    unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
+    local log_file="${RUNS_DIR}/${task_id}/sandbox.log"
+    local auth_file="${RUNS_DIR}/${task_id}/auth-url"
+    local self_script="${SCRIPT_DIR}/dsh-sandbox.sh"
+    : > "$log_file"
+    rm -f "$auth_file"
+
+    if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -- true >/dev/null 2>&1; then
+      systemctl --user reset-failed "dsh-sandbox-${unit_safe}.service" 2>/dev/null || true
+      systemd-run --user \
+        --unit="dsh-sandbox-${unit_safe}" \
+        --collect \
+        --description="dsh-sandbox background daemon (${task_id}, port ${task_port})" \
+        -p "MemoryMax=${DSH_MEM_MAX}" \
+        -p "CPUQuota=${DSH_CPU_QUOTA}" \
+        -p "TasksMax=${DSH_TASKS_MAX}" \
+        -p "StandardOutput=append:${log_file}" \
+        -p "StandardError=append:${log_file}" \
+        -p "KillMode=control-group" \
+        -E "DSH_WEB_HOST=${DSH_WEB_HOST}" \
+        -E "DSH_ENFORCE_IPTABLES=${DSH_ENFORCE_IPTABLES}" \
+        -E "DSH_MITM_PORT=${MITM_PORT}" \
+        -- "$self_script" start --_daemon-worker --port "$task_port" "$task_id" >/dev/null
+    else
+      nohup setsid "$self_script" start --_daemon-worker --port "$task_port" "$task_id" \
+        </dev/null >> "$log_file" 2>&1 &
+    fi
+
+    log_info "Starting sandbox '${task_id}' in background (port ${task_port}, persistent across menu/SSH exit)..."
+    local i ready=0
+    for ((i = 0; i < 40; i++)); do
+      if [[ -s "$auth_file" ]]; then
+        ready=1
+        break
+      fi
+      sleep 0.5
+    done
+
+    if [[ "$ready" -eq 1 ]]; then
+      printf '\n'
+      printf '====================================================\n'
+      printf '  Sandbox "%s" 已在后台常驻启动!\n' "$task_id"
+      printf '====================================================\n'
+      printf '  认证访问:  %s\n' "$(cat "$auth_file")"
+      printf '  工作空间:  %s -> /workspace\n' "$workspace_dir"
+      printf '  防火墙:    iptables ENFORCED (%s -> 127.0.0.1:%s)\n' "$DSH_SANDBOX_USER" "$MITM_PORT"
+      printf '  查看日志:  dsh-sandbox logs %s\n' "$task_id"
+      printf '  停止沙箱:  dsh-sandbox stop %s\n' "$task_id"
+      printf '====================================================\n'
+      return 0
+    else
+      log_warn "Sandbox '${task_id}' started in background, but auth URL not ready within 20s. Recent log:"
+      tail -n 20 "$log_file" >&2 || true
+      return 1
+    fi
+  fi
 
   # Ephemeral writable .dsh copy destroyed automatically on exit
   EPHEMERAL_DSH="$(mktemp -d "/tmp/dsh-ephemeral-${task_id}-XXXXXX")"
@@ -722,8 +890,10 @@ cmd_start() {
   ACTIVE_TASK_PORT="$task_port"
   ACTIVE_WORKSPACE_DIR="$workspace_dir"
   ACTIVE_AUTH_URL_FILE="${RUNS_DIR}/${task_id}/auth-url"
+  ACTIVE_PID_FILE="${RUNS_DIR}/${task_id}/sandbox.pid"
   ACTIVE_SYSTEMD_SCOPED="false"
   rm -f "$ACTIVE_AUTH_URL_FILE" 2>/dev/null || true
+  printf '%s\n' "$$" > "$ACTIVE_PID_FILE"
   cleanup_ephemeral() {
     local rc=$?
     if [[ "${CLEANED_UP:-0}" -eq 0 ]]; then
@@ -735,7 +905,7 @@ cmd_start() {
           rm -rf "$EPHEMERAL_DSH" 2>/dev/null || true
         fi
       fi
-      rm -f "${ACTIVE_AUTH_URL_FILE:-}" 2>/dev/null || true
+      rm -f "${ACTIVE_AUTH_URL_FILE:-}" "${ACTIVE_PID_FILE:-}" 2>/dev/null || true
       append_run_record "stop" "${ACTIVE_TASK_ID:-unknown}" "$$" "${ACTIVE_WORKSPACE_DIR:-}" "${EPHEMERAL_DSH:-}" "${ACTIVE_SYSTEMD_SCOPED:-false}" "$rc" "${ACTIVE_TASK_PORT:-}" || true
       log_info "Task '${ACTIVE_TASK_ID:-unknown}' (port=${ACTIVE_TASK_PORT:-?}) exited (code=${rc}); ephemeral .dsh destroyed. Workspace preserved at: ${ACTIVE_WORKSPACE_DIR:-}"
     fi
@@ -942,9 +1112,11 @@ cmd_start() {
     exec_cmd=("/bin/bash" "-i")
   fi
 
-  # Check if systemd-run --user --scope is available for 4C8G cgroup limits
+  # Check if systemd-run --user --scope is available for 4C8G cgroup limits (skip if already inside daemon service)
   local -a runner_prefix=()
-  if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -- true >/dev/null 2>&1; then
+  if [[ "$is_daemon_worker" -eq 1 ]]; then
+    ACTIVE_SYSTEMD_SCOPED="true"
+  elif command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -- true >/dev/null 2>&1; then
     ACTIVE_SYSTEMD_SCOPED="true"
     local unit_safe
     unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
@@ -1291,10 +1463,8 @@ cmd_delete() {
     esac
   fi
 
-  # Stop any running systemd user scope for this task
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user stop "dsh-sandbox-${unit_safe}-*.scope" 2>/dev/null || true
-  fi
+  # Stop any running daemon service / scope / process for this task
+  cmd_stop "$task_id" >/dev/null 2>&1 || true
 
   # Remove ephemeral dirs and task directory (releases pinned port + workspace)
   local eph_left
@@ -1339,18 +1509,19 @@ cmd_menu() {
     printf '====================================================\n'
     printf '   dsh 安全测试沙箱 快速启动菜单 (bwrap + mitmproxy)\n'
     printf '====================================================\n'
-    printf '  [1] 正常模式 (直接回车默认进入当前 Shell)\n'
-    printf '  [2] 启动新安全测试沙箱\n'
-    printf '  [3] 复用已有 workspace 续测\n'
-    printf '  [4] 重新同步插件并刷新 mitmproxy 密钥\n'
+    printf '  [1] 正常模式 (退出菜单进入 Shell，后台沙箱继续运行)\n'
+    printf '  [2] 启动新安全测试沙箱 (后台常驻)\n'
+    printf '  [3] 启动/续测已有沙箱 (运行中则直接显示链接)\n'
+    printf '  [4] 停止运行中沙箱 (保留 workspace 与固化端口)\n'
     printf '  [5] 查看状态看板与外泄审计\n'
-    printf '  [6] 停止 mitmproxy 清空内存 Key\n'
-    printf '  [7] 查询认证 URL (正常 dsh / 运行中沙箱)\n'
-    printf '  [8] 删除指定沙箱 (释放端口与 workspace)\n'
+    printf '  [6] 查询认证 URL (正常 dsh / 运行中沙箱)\n'
+    printf '  [7] 重新同步插件并刷新 mitmproxy 密钥\n'
+    printf '  [8] 删除指定沙箱 (停止并释放端口与 workspace)\n'
+    printf '  [9] 停止 mitmproxy 清空内存 Key\n'
     printf '====================================================\n'
 
     local choice=""
-    read -r -p "请选择 [1-8] (默认 1): " choice || return 0
+    read -r -p "请选择 [1-9] (默认 1): " choice || return 0
     choice="${choice:-1}"
 
     case "$choice" in
@@ -1378,12 +1549,17 @@ cmd_menu() {
           menu_pause
           continue
         fi
-        printf '\n已有 workspace 列表:\n'
+        printf '\n已有沙箱列表:\n'
         local idx=1
-        local t t_port
+        local t t_port t_st
         for t in "${tasks[@]}"; do
           t_port="$(cat "${RUNS_DIR}/${t}/port" 2>/dev/null || printf '-')"
-          printf '  [%d] %-20s (port: %s)\n' "$idx" "$t" "$t_port"
+          if is_task_running "$t"; then
+            t_st="ACTIVE"
+          else
+            t_st="idle"
+          fi
+          printf '  [%d] %-20s port=%-5s [%s]\n' "$idx" "$t" "$t_port" "$t_st"
           idx=$((idx + 1))
         done
         local pick=""
@@ -1398,8 +1574,37 @@ cmd_menu() {
         menu_pause
         ;;
       4)
-        [[ -t 1 ]] && clear
-        cmd_sync || true
+        local -a run_tasks=()
+        if [[ -d "$RUNS_DIR" ]]; then
+          local rd
+          for rd in "$RUNS_DIR"/*; do
+            if [[ -d "$rd" ]] && is_task_running "$(basename "$rd")"; then
+              run_tasks+=("$(basename "$rd")")
+            fi
+          done
+        fi
+        if [[ ${#run_tasks[@]} -eq 0 ]]; then
+          printf '\n'
+          log_info "当前没有运行中的沙箱。"
+          menu_pause
+          continue
+        fi
+        printf '\n运行中的沙箱列表:\n'
+        local ridx=1
+        local rt rt_port
+        for rt in "${run_tasks[@]}"; do
+          rt_port="$(cat "${RUNS_DIR}/${rt}/port" 2>/dev/null || printf '-')"
+          printf '  [%d] %-20s (port: %s)\n' "$ridx" "$rt" "$rt_port"
+          ridx=$((ridx + 1))
+        done
+        local rpick=""
+        read -r -p "输入要停止的序号或 task_id (回车取消): " rpick || continue
+        [[ -z "$rpick" ]] && continue
+        if [[ "$rpick" =~ ^[0-9]+$ ]] && (( rpick >= 1 && rpick <= ${#run_tasks[@]} )); then
+          cmd_stop "${run_tasks[$((rpick - 1))]}" || true
+        else
+          cmd_stop "$rpick" || true
+        fi
         menu_pause
         ;;
       5)
@@ -1409,12 +1614,12 @@ cmd_menu() {
         ;;
       6)
         [[ -t 1 ]] && clear
-        cmd_stop_mitm || true
+        cmd_auth || true
         menu_pause
         ;;
       7)
         [[ -t 1 ]] && clear
-        cmd_auth || true
+        cmd_sync || true
         menu_pause
         ;;
       8)
@@ -1449,6 +1654,11 @@ cmd_menu() {
         fi
         menu_pause
         ;;
+      9)
+        [[ -t 1 ]] && clear
+        cmd_stop_mitm || true
+        menu_pause
+        ;;
       *)
         printf '\n无效选项: %s\n' "$choice"
         menu_pause
@@ -1462,15 +1672,17 @@ usage() {
 Usage: dsh-sandbox.sh <subcommand> [args...]
 
 Subcommands:
-  menu                                     Interactive startup selection menu
-  start [task_id] [--port N] [-- cmd...]   Start an isolated dsh sandbox (pinned port in 19100-19199, iptables enforced)
-  delete|rm [-f|--force] <task_id>         Delete a sandbox task (stop scope, free pinned port & remove workspace)
-  auth [task_id|normal]                    Show dsh web ?token=... authentication URLs (normal & sandboxes)
-  setup-firewall                           Configure dedicated dshbox user + reboot-persistent iptables mandatory proxy rules
-  sync                                     Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
-  status                                   Show mitmproxy status, firewall guard, workspaces, pinned ports, runs, and audit
-  stop-mitm                                Stop mitmproxy and wipe in-memory API keys
-  shell-hook                               Print ~/.bashrc / ~/.zshrc startup hook snippet
+  menu                                              Interactive startup selection menu
+  start [task_id] [--port N] [--fg] [-- cmd...]     Start dsh web in background daemon (or foreground with --fg / -- cmd)
+  stop <task_id>                                    Stop a running background sandbox (preserves workspace & pinned port)
+  logs <task_id> [lines]                            Show recent logs of a background sandbox
+  delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop daemon, free pinned port & remove workspace)
+  auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
+  setup-firewall                                    Configure dedicated dshbox user + reboot-persistent iptables mandatory proxy rules
+  sync                                              Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
+  status                                            Show mitmproxy status, firewall guard, workspaces, pinned ports, runs, and audit
+  stop-mitm                                         Stop mitmproxy and wipe in-memory API keys
+  shell-hook                                        Print ~/.bashrc / ~/.zshrc startup hook snippet
 
 Environment variables:
   DSH_SOURCE_DIR               Source .dsh directory (default: ~/.dsh)
@@ -1498,6 +1710,12 @@ main() {
       ;;
     start)
       cmd_start "$@"
+      ;;
+    stop)
+      cmd_stop "$@"
+      ;;
+    logs)
+      cmd_logs "$@"
       ;;
     delete|rm)
       cmd_delete "$@"
