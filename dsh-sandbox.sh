@@ -57,8 +57,10 @@ CERTS_DIR="${SANDBOX_ROOT}/certs"
 
 MITM_HOST="${DSH_MITM_HOST:-127.0.0.1}"
 MITM_PORT="${DSH_MITM_PORT:-18080}"
-MITM_WEB="${DSH_MITM_WEB:-1}"
+MITM_WEB="${DSH_MITM_WEB:-0}"
 MITM_WEB_PORT="${DSH_MITM_WEB_PORT:-18081}"
+MITM_UPSTREAM="${DSH_MITM_UPSTREAM:-}"
+MITM_UPSTREAM_INSECURE="${DSH_MITM_UPSTREAM_INSECURE:-1}"
 MITM_CONFDIR="${DSH_MITM_CONFDIR:-${HOME}/.mitmproxy}"
 MITM_PID_FILE="${STATE_DIR}/mitm.pid"
 MITM_STATE_FILE="${STATE_DIR}/mitm.json"
@@ -151,14 +153,18 @@ DSH_WEB_HOST="${DSH_WEB_HOST}"
 DSH_PORT_START="19100"
 DSH_PORT_END="19199"
 
-# --- 3. mitmproxy 正向代理、Web Dashboard 与白名单 ---
+# --- 3. mitmproxy 正向代理、上游串联 (Caido) 与白名单 ---
 DSH_MITM_HOST="127.0.0.1"
 DSH_MITM_PORT="18080"
-# 启用 mitmweb 官方实时抓包 Dashboard (1=开启, 0=仅后台 mitmdump)
-DSH_MITM_WEB="1"
+# 串联上游抓包工具（如 Caido: http://127.0.0.1:18082；留空则直连目标）
+DSH_MITM_UPSTREAM="http://127.0.0.1:18082"
+# 串联本机自签 CA 的抓包工具（如 Caido/Burp）时跳过上游证书校验 (1=跳过, 0=严格校验)
+DSH_MITM_UPSTREAM_INSECURE="1"
+# 启用 mitmweb 官方抓包面板 (使用 Caido 时可设为 0 节省内存)
+DSH_MITM_WEB="0"
 DSH_MITM_WEB_HOST="${DSH_WEB_HOST}"
 DSH_MITM_WEB_PORT="18081"
-# 可选：自定义 mitmweb 登录密码（留空则每次 sync 自动生成随机 token，通过 dsh-sandbox auth 查看）
+# 可选：自定义 mitmweb 登录密码（留空则每次 sync 自动生成随机 token）
 # DSH_MITM_WEB_PASSWORD="your-dashboard-password"
 # 额外放行的模型域名（逗号分隔，支持 host:port 与 *.example.com）
 DSH_EXTRA_ALLOWED_HOSTS=""
@@ -667,9 +673,15 @@ print(json.dumps(d.get("ro_overlay_dirs", [])))
   mkdir -p "$MITM_CONFDIR"
   local mitm_bin="mitmdump"
   local -a mitm_extra_args=()
+  if [[ -n "$MITM_UPSTREAM" ]]; then
+    mitm_extra_args+=(--mode "upstream:${MITM_UPSTREAM}")
+    if [[ "$MITM_UPSTREAM_INSECURE" == "1" ]]; then
+      mitm_extra_args+=(--ssl-insecure)
+    fi
+  fi
   if [[ "$MITM_WEB" == "1" ]] && command -v mitmweb >/dev/null 2>&1; then
     mitm_bin="mitmweb"
-    mitm_extra_args=(
+    mitm_extra_args+=(
       --web-host "$MITM_WEB_HOST"
       --web-port "$MITM_WEB_PORT"
       --no-web-open-browser
@@ -690,9 +702,9 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
       mitm_extra_args+=(--set "web_password=${web_pw}")
     fi
     unset web_pw
-    log_info "Starting mitmweb on ${MITM_HOST}:${MITM_PORT} (Dashboard: http://${MITM_WEB_HOST}:${MITM_WEB_PORT}) with in-memory pipe key injection..."
+    log_info "Starting mitmweb on ${MITM_HOST}:${MITM_PORT} (Dashboard: http://${MITM_WEB_HOST}:${MITM_WEB_PORT}${MITM_UPSTREAM:+, upstream=${MITM_UPSTREAM}}) with in-memory pipe key injection..."
   else
-    log_info "Starting mitmdump on ${MITM_HOST}:${MITM_PORT} with in-memory pipe key injection..."
+    log_info "Starting mitmdump on ${MITM_HOST}:${MITM_PORT}${MITM_UPSTREAM:+ (upstream=${MITM_UPSTREAM})} with in-memory pipe key injection..."
   fi
 
   local log_offset=0
@@ -1374,7 +1386,7 @@ cmd_status() {
   elif is_firewall_enforced; then
     fw_state="ENFORCED (uid=${DSH_SANDBOX_USER} -> ONLY ${MITM_HOST}:${MITM_PORT})"
   fi
-  python3 - "$MITM_STATE_FILE" "$MITM_PID_FILE" "$RUNS_DIR" "$RUNS_LOG_FILE" "$AUDIT_LOG_FILE" "$DSH_WEB_HOST" "$DSH_PORT_START" "$DSH_PORT_END" "$fw_state" <<'PYEOF'
+  python3 - "$MITM_STATE_FILE" "$MITM_PID_FILE" "$RUNS_DIR" "$RUNS_LOG_FILE" "$AUDIT_LOG_FILE" "$DSH_WEB_HOST" "$DSH_PORT_START" "$DSH_PORT_END" "$fw_state" "${MITM_UPSTREAM:-direct}" <<'PYEOF'
 import json, os, socket, sys
 from pathlib import Path
 
@@ -1387,6 +1399,7 @@ web_host = sys.argv[6]
 port_start = sys.argv[7]
 port_end = sys.argv[8]
 fw_state = sys.argv[9]
+upstream_str = sys.argv[10]
 
 def port_listening(host: str, port: int) -> bool:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1429,6 +1442,7 @@ mitm_web_url = web_url_path.read_text(encoding="utf-8").strip() if (running and 
 print(f"\n[1] mitmproxy Proxy: {status_label}")
 print(f"    PID:             {pid if running else '-'}")
 print(f"    Listen:          http://{state.get('host', '127.0.0.1')}:{state.get('port', 18080)}")
+print(f"    Upstream Proxy:  {upstream_str}")
 print(f"    Web Dashboard:   {mitm_web_url}")
 print(f"    Keys in memory:  {state.get('keys_count', 0) if running else 0}")
 print(f"    Whitelisted:     {state.get('allowed_hosts_count', 0)} host(s)")
