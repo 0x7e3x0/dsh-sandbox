@@ -1320,10 +1320,15 @@ fi
 EOF
 }
 
+menu_pause() {
+  printf '\n'
+  read -r -p "按回车返回菜单..." _ || true
+}
+
 cmd_menu() {
   ensure_dirs
   while true; do
-    printf '\n'
+    [[ -t 1 ]] && clear
     printf '====================================================\n'
     printf '   dsh 安全测试沙箱 快速启动菜单 (bwrap + mitmproxy)\n'
     printf '====================================================\n'
@@ -1348,7 +1353,9 @@ cmd_menu() {
       2)
         local tid=""
         read -r -p "输入任务名 task_id (留空自动生成): " tid || continue
+        [[ -t 1 ]] && clear
         cmd_start ${tid:+"$tid"} || true
+        menu_pause
         ;;
       3)
         local -a tasks=()
@@ -1359,7 +1366,9 @@ cmd_menu() {
           done
         fi
         if [[ ${#tasks[@]} -eq 0 ]]; then
+          printf '\n'
           log_info "当前没有已保存的 workspace，请选择 [2] 新建任务。"
+          menu_pause
           continue
         fi
         printf '\n已有 workspace 列表:\n'
@@ -1373,23 +1382,33 @@ cmd_menu() {
         local pick=""
         read -r -p "输入序号或 task_id (回车取消): " pick || continue
         [[ -z "$pick" ]] && continue
+        [[ -t 1 ]] && clear
         if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#tasks[@]} )); then
           cmd_start "${tasks[$((pick - 1))]}" || true
         else
           cmd_start "$pick" || true
         fi
+        menu_pause
         ;;
       4)
+        [[ -t 1 ]] && clear
         cmd_sync || true
+        menu_pause
         ;;
       5)
+        [[ -t 1 ]] && clear
         cmd_status || true
+        menu_pause
         ;;
       6)
+        [[ -t 1 ]] && clear
         cmd_stop_mitm || true
+        menu_pause
         ;;
       7)
+        [[ -t 1 ]] && clear
         cmd_auth || true
+        menu_pause
         ;;
       8)
         local -a del_tasks=()
@@ -1400,7 +1419,9 @@ cmd_menu() {
           done
         fi
         if [[ ${#del_tasks[@]} -eq 0 ]]; then
+          printf '\n'
           log_info "当前没有可删除的沙箱。"
+          menu_pause
           continue
         fi
         printf '\n可删除的沙箱列表:\n'
@@ -1419,9 +1440,11 @@ cmd_menu() {
         else
           cmd_delete "$dpick" || true
         fi
+        menu_pause
         ;;
       *)
-        printf '无效选项: %s\n' "$choice"
+        printf '\n无效选项: %s\n' "$choice"
+        menu_pause
         ;;
     esac
   done
