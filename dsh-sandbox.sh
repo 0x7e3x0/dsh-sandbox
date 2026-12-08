@@ -523,12 +523,15 @@ cmd_start() {
   ACTIVE_TASK_ID="$task_id"
   ACTIVE_TASK_PORT="$task_port"
   ACTIVE_WORKSPACE_DIR="$workspace_dir"
+  ACTIVE_AUTH_URL_FILE="${RUNS_DIR}/${task_id}/auth-url"
   ACTIVE_SYSTEMD_SCOPED="false"
+  rm -f "$ACTIVE_AUTH_URL_FILE" 2>/dev/null || true
   cleanup_ephemeral() {
     local rc=$?
     if [[ "${CLEANED_UP:-0}" -eq 0 ]]; then
       CLEANED_UP=1
       rm -rf "${EPHEMERAL_DSH:-}" 2>/dev/null || true
+      rm -f "${ACTIVE_AUTH_URL_FILE:-}" 2>/dev/null || true
       append_run_record "stop" "${ACTIVE_TASK_ID:-unknown}" "$$" "${ACTIVE_WORKSPACE_DIR:-}" "${EPHEMERAL_DSH:-}" "${ACTIVE_SYSTEMD_SCOPED:-false}" "$rc" "${ACTIVE_TASK_PORT:-}" || true
       log_info "Task '${ACTIVE_TASK_ID:-unknown}' (port=${ACTIVE_TASK_PORT:-?}) exited (code=${rc}); ephemeral .dsh destroyed. Workspace preserved at: ${ACTIVE_WORKSPACE_DIR:-}"
     fi
@@ -724,13 +727,45 @@ cmd_start() {
   fi
 
   log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
+  log_info "Auth URL:  query anytime with: dsh-sandbox auth ${task_id}"
   log_info "Workspace: ${workspace_dir} -> /workspace"
   log_info "Proxy:     ${proxy_url} (placeholder: ${placeholder})"
   append_run_record "start" "$task_id" "$$" "$workspace_dir" "$EPHEMERAL_DSH" "$ACTIVE_SYSTEMD_SCOPED" "0" "$task_port"
 
+  local capture_auth=0
+  if [[ ${#extra_cmd[@]} -eq 0 && -n "$dsh_bin" ]]; then
+    capture_auth=1
+  fi
+
   set +e
-  "${runner_prefix[@]}" bwrap "${bwrap_args[@]}" -- "${target_cmd[@]}"
-  local rc=$?
+  if [[ "$capture_auth" -eq 1 ]]; then
+    # Stream dsh web output live while capturing its per-process ?token=... auth URL
+    "${runner_prefix[@]}" bwrap "${bwrap_args[@]}" -- "${target_cmd[@]}" 2>&1 | \
+      python3 -u -c '
+import os, re, sys
+from pathlib import Path
+
+auth_file = Path(sys.argv[1])
+pat = re.compile(r"(https?://[^\s]+(?:\?|&)token=[A-Za-z0-9._-]+)")
+for line in sys.stdin:
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    m = pat.search(line)
+    if m:
+        url = m.group(1)
+        try:
+            auth_file.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(auth_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(url + "\n")
+        except OSError:
+            pass
+' "$ACTIVE_AUTH_URL_FILE"
+    local rc="${PIPESTATUS[0]}"
+  else
+    "${runner_prefix[@]}" bwrap "${bwrap_args[@]}" -- "${target_cmd[@]}"
+    local rc=$?
+  fi
   set -e
   (exit "$rc") || true
   cleanup_ephemeral
@@ -865,6 +900,90 @@ print("")
 PYEOF
 }
 
+cmd_auth() {
+  ensure_dirs
+  local filter="${1:-}"
+  python3 - "$RUNS_DIR" "$DSH_WEB_HOST" "$filter" <<'PYEOF'
+import re, socket, subprocess, sys
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+runs_dir = Path(sys.argv[1])
+web_host = sys.argv[2]
+filt = sys.argv[3].strip()
+token_re = re.compile(r"(https?://[^\s]+(?:\?|&)token=[A-Za-z0-9._-]+)")
+
+def port_listening(host: str, port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.15)
+    try:
+        s.connect((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+def show_normal():
+    print("[Normal dsh.service]")
+    try:
+        out = subprocess.check_output(
+            ["journalctl", "--user", "-u", "dsh.service", "-b", "--no-pager"],
+            stderr=subprocess.DEVNULL, text=True,
+        )
+    except Exception:
+        out = ""
+    urls = token_re.findall(out)
+    if not urls:
+        print("  (no active dsh.service ?token= URL found in current boot journal)")
+        return
+    latest = urls[-1]
+    parsed = urlparse(latest)
+    tok = (parse_qs(parsed.query).get("token") or [""])[0]
+    print(f"  Local URL:  {latest}")
+    if tok and web_host and web_host != "127.0.0.1":
+        # Check common dsh-caddy LAN HTTPS port 3443
+        if port_listening(web_host, 3443):
+            print(f"  LAN URL:    https://{web_host}:3443/?token={tok}")
+    if tok:
+        print(f"  Token:      {tok}")
+
+def show_sandboxes(target_task: str = ""):
+    print("\n[Sandbox Instances]")
+    found = False
+    if runs_dir.exists():
+        for d in sorted(runs_dir.iterdir()):
+            if not d.is_dir():
+                continue
+            tid = d.name
+            if target_task and tid != target_task:
+                continue
+            af = d / "auth-url"
+            pf = d / "port"
+            port_num = int(pf.read_text(encoding="utf-8").strip()) if pf.is_file() and pf.read_text(encoding="utf-8").strip().isdigit() else None
+            alive = port_listening(web_host, port_num) if port_num else False
+            if af.is_file():
+                url = af.read_text(encoding="utf-8").strip()
+                state = "ACTIVE" if alive else "stale/stopped"
+                print(f"  - {tid:<18} [{state}]  {url}")
+                found = True
+            elif target_task:
+                state = "ACTIVE (waiting for auth URL)" if alive else "stopped"
+                print(f"  - {tid:<18} [{state}]  (no auth-url recorded)")
+                found = True
+    if not found:
+        print("  (no running sandbox auth URLs recorded)")
+
+if filt == "normal":
+    show_normal()
+elif filt:
+    show_sandboxes(filt)
+else:
+    show_normal()
+    show_sandboxes("")
+PYEOF
+}
+
 cmd_shell_hook() {
   local self_path
   self_path="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${SCRIPT_DIR}/dsh-sandbox.sh")"
@@ -894,10 +1013,11 @@ cmd_menu() {
     printf '  [4] 重新同步插件并刷新 mitmproxy 密钥\n'
     printf '  [5] 查看状态看板与外泄审计\n'
     printf '  [6] 停止 mitmproxy 清空内存 Key\n'
+    printf '  [7] 查询认证 URL (正常 dsh / 运行中沙箱)\n'
     printf '====================================================\n'
 
     local choice=""
-    read -r -p "请选择 [1-6] (默认 1): " choice || return 0
+    read -r -p "请选择 [1-7] (默认 1): " choice || return 0
     choice="${choice:-1}"
 
     case "$choice" in
@@ -947,6 +1067,9 @@ cmd_menu() {
       6)
         cmd_stop_mitm || true
         ;;
+      7)
+        cmd_auth || true
+        ;;
       *)
         printf '无效选项: %s\n' "$choice"
         ;;
@@ -961,6 +1084,7 @@ Usage: dsh-sandbox.sh <subcommand> [args...]
 Subcommands:
   menu                                     Interactive startup selection menu
   start [task_id] [--port N] [-- cmd...]   Start an isolated dsh sandbox (pinned port in 19100-19199)
+  auth [task_id|normal]                    Show dsh web ?token=... authentication URLs (normal & sandboxes)
   sync                                     Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
   status                                   Show mitmproxy status, workspaces, pinned ports, runs, and audit
   stop-mitm                                Stop mitmproxy and wipe in-memory API keys
@@ -992,6 +1116,9 @@ main() {
       ;;
     start)
       cmd_start "$@"
+      ;;
+    auth)
+      cmd_auth "$@"
       ;;
     sync)
       cmd_sync "$@"

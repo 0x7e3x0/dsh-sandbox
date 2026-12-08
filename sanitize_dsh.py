@@ -413,6 +413,11 @@ class SecretCollector:
             new_dict: dict[Any, Any] = {}
             for k, v in obj.items():
                 k_str = str(k)
+                # Drop host browser-session grant record so dsh web generates a fresh
+                # valid 32-byte base64url signing secret per ephemeral sandbox.
+                if k_str == "client-connection/browser-session":
+                    changed = True
+                    continue
                 next_hint = f"{context_hint} {k_str}".strip()
                 if isinstance(k, str) and is_secret_field_name(k) and is_real_secret(v):
                     target_host = local_hosts[0] if local_hosts else infer_host_from_context(k_str, context_hint)
