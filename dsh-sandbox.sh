@@ -869,19 +869,21 @@ cmd_start() {
     target_cmd=("/bin/bash" "-i")
   fi
 
-  # When running as dedicated dshbox user, ensure ephemeral .credentials.yaml is
-  # owned by dshbox with strict mode 0600 (no ACL mask) so dsh-credentials-local accepts it.
+  # When running as dedicated dshbox user, ensure ephemeral private files are
+  # owned by dshbox with strict mode 0600 (no ACL mask) so dsh plugins can chmod/read them.
   local -a exec_cmd=("${target_cmd[@]}")
   if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
     exec_cmd=(
       /bin/bash -c
-      'if [ -f "$HOME/.dsh/.credentials.yaml" ]; then
-         umask 077
-         cp "$HOME/.dsh/.credentials.yaml" "$HOME/.dsh/.credentials.yaml.box"
-         setfacl -b "$HOME/.dsh/.credentials.yaml.box" 2>/dev/null || true
-         chmod 600 "$HOME/.dsh/.credentials.yaml.box"
-         mv -f "$HOME/.dsh/.credentials.yaml.box" "$HOME/.dsh/.credentials.yaml"
-       fi
+      'umask 077
+       for f in "$HOME/.dsh/.credentials.yaml" "$HOME/.dsh/mobile-access/installation-id"; do
+         if [ -f "$f" ]; then
+           cp "$f" "${f}.box"
+           setfacl -b "${f}.box" 2>/dev/null || true
+           chmod 600 "${f}.box"
+           mv -f "${f}.box" "$f"
+         fi
+       done
        exec "$@"'
       _ "${target_cmd[@]}"
     )
@@ -932,19 +934,22 @@ from pathlib import Path
 
 auth_file = Path(sys.argv[1])
 pat = re.compile(r"(https?://[^\s]+(?:\?|&)token=[A-Za-z0-9._-]+)")
-for line in sys.stdin:
-    sys.stdout.write(line)
-    sys.stdout.flush()
-    m = pat.search(line)
-    if m:
-        url = m.group(1)
-        try:
-            auth_file.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(auth_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(url + "\n")
-        except OSError:
-            pass
+try:
+    for line in sys.stdin:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        m = pat.search(line)
+        if m:
+            url = m.group(1)
+            try:
+                auth_file.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(auth_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(url + "\n")
+            except OSError:
+                pass
+except (KeyboardInterrupt, BrokenPipeError):
+    pass
 ' "$ACTIVE_AUTH_URL_FILE"
     local rc="${PIPESTATUS[0]}"
   else
@@ -1177,6 +1182,74 @@ else:
 PYEOF
 }
 
+cmd_delete() {
+  ensure_dirs
+  local force=0
+  local task_id=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f|--force)
+        force=1
+        shift
+        ;;
+      -*)
+        log_err "Unknown option for delete: $1"
+        return 1
+        ;;
+      *)
+        if [[ -z "$task_id" ]]; then
+          task_id="$1"
+          shift
+        else
+          log_err "Unexpected extra argument: $1"
+          return 1
+        fi
+        ;;
+    esac
+  done
+
+  if [[ -z "$task_id" ]]; then
+    log_err "Usage: dsh-sandbox delete [-f|--force] <task_id>"
+    return 1
+  fi
+  validate_task_id "$task_id"
+
+  local task_dir="${RUNS_DIR}/${task_id}"
+  if [[ ! -d "$task_dir" ]]; then
+    log_err "Sandbox task '${task_id}' not found under ${RUNS_DIR}."
+    return 1
+  fi
+
+  local task_port
+  task_port="$(cat "${task_dir}/port" 2>/dev/null || printf '-')"
+  local unit_safe
+  unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
+
+  if [[ "$force" -ne 1 ]]; then
+    local confirm=""
+    read -r -p "确认删除沙箱 '${task_id}' (port=${task_port}, workspace=${task_dir}/workspace)？[y/N]: " confirm || return 1
+    case "$confirm" in
+      y|Y|yes|YES) ;;
+      *)
+        log_info "已取消删除 '${task_id}'。"
+        return 0
+        ;;
+    esac
+  fi
+
+  # Stop any running systemd user scope for this task
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop "dsh-sandbox-${unit_safe}-*.scope" 2>/dev/null || true
+  fi
+
+  # Remove ephemeral dirs and task directory (releases pinned port + workspace)
+  rm -rf /tmp/dsh-ephemeral-"${task_id}"-* 2>/dev/null || true
+  rm -rf "$task_dir"
+  append_run_record "delete" "$task_id" "$$" "${task_dir}/workspace" "" "false" "0" "${task_port/-/}" || true
+  log_info "Deleted sandbox '${task_id}' (released port ${task_port} and removed ${task_dir})."
+}
+
 cmd_shell_hook() {
   local self_path
   self_path="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${SCRIPT_DIR}/dsh-sandbox.sh")"
@@ -1207,10 +1280,11 @@ cmd_menu() {
     printf '  [5] 查看状态看板与外泄审计\n'
     printf '  [6] 停止 mitmproxy 清空内存 Key\n'
     printf '  [7] 查询认证 URL (正常 dsh / 运行中沙箱)\n'
+    printf '  [8] 删除指定沙箱 (释放端口与 workspace)\n'
     printf '====================================================\n'
 
     local choice=""
-    read -r -p "请选择 [1-7] (默认 1): " choice || return 0
+    read -r -p "请选择 [1-8] (默认 1): " choice || return 0
     choice="${choice:-1}"
 
     case "$choice" in
@@ -1263,6 +1337,35 @@ cmd_menu() {
       7)
         cmd_auth || true
         ;;
+      8)
+        local -a del_tasks=()
+        if [[ -d "$RUNS_DIR" ]]; then
+          local dd
+          for dd in "$RUNS_DIR"/*; do
+            [[ -d "$dd" ]] && del_tasks+=("$(basename "$dd")")
+          done
+        fi
+        if [[ ${#del_tasks[@]} -eq 0 ]]; then
+          log_info "当前没有可删除的沙箱。"
+          continue
+        fi
+        printf '\n可删除的沙箱列表:\n'
+        local didx=1
+        local dt dt_port
+        for dt in "${del_tasks[@]}"; do
+          dt_port="$(cat "${RUNS_DIR}/${dt}/port" 2>/dev/null || printf '-')"
+          printf '  [%d] %-20s (port: %s)\n' "$didx" "$dt" "$dt_port"
+          didx=$((didx + 1))
+        done
+        local dpick=""
+        read -r -p "输入要删除的序号或 task_id (回车取消): " dpick || continue
+        [[ -z "$dpick" ]] && continue
+        if [[ "$dpick" =~ ^[0-9]+$ ]] && (( dpick >= 1 && dpick <= ${#del_tasks[@]} )); then
+          cmd_delete "${del_tasks[$((dpick - 1))]}" || true
+        else
+          cmd_delete "$dpick" || true
+        fi
+        ;;
       *)
         printf '无效选项: %s\n' "$choice"
         ;;
@@ -1277,6 +1380,7 @@ Usage: dsh-sandbox.sh <subcommand> [args...]
 Subcommands:
   menu                                     Interactive startup selection menu
   start [task_id] [--port N] [-- cmd...]   Start an isolated dsh sandbox (pinned port in 19100-19199, iptables enforced)
+  delete|rm [-f|--force] <task_id>         Delete a sandbox task (stop scope, free pinned port & remove workspace)
   auth [task_id|normal]                    Show dsh web ?token=... authentication URLs (normal & sandboxes)
   setup-firewall                           Configure dedicated dshbox user + reboot-persistent iptables mandatory proxy rules
   sync                                     Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
@@ -1310,6 +1414,9 @@ main() {
       ;;
     start)
       cmd_start "$@"
+      ;;
+    delete|rm)
+      cmd_delete "$@"
       ;;
     auth)
       cmd_auth "$@"
