@@ -1230,10 +1230,17 @@ cmd_start() {
     fi
   fi
 
-  # Fail-closed check for Docker image & bridge firewall
+  # Fail-closed check for Docker image, gVisor runtime & bridge firewall
   if ! docker image inspect "$DSH_DOCKER_IMAGE" >/dev/null 2>&1; then
     log_err "Docker image '${DSH_DOCKER_IMAGE}' not found. Run 'dsh-sandbox build' first."
     return 1
+  fi
+  if [[ -n "${DSH_DOCKER_RUNTIME:-}" && "$DSH_DOCKER_RUNTIME" != "runc" ]]; then
+    if ! docker info --format '{{.Runtimes}}' 2>/dev/null | grep -qw "$DSH_DOCKER_RUNTIME"; then
+      log_err "Docker runtime '${DSH_DOCKER_RUNTIME}' is not registered in Docker."
+      log_err "Run '${SCRIPT_DIR}/install.sh' to install gVisor runsc, or set DSH_DOCKER_RUNTIME=\"runc\" in ${SANDBOX_ENV_FILE}."
+      return 1
+    fi
   fi
   if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]] && ! is_firewall_enforced; then
     log_err "Mandatory Docker bridge firewall (DSH_DOCKER_IN on ${DSH_DOCKER_BRIDGE}) is NOT active."
