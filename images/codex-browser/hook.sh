@@ -11,6 +11,7 @@ if [[ -n "${DSH_LLM_GW_URL:-}" ]]; then
     cat > "$_cfg" <<EOF
 model = "${_codex_model}"
 model_provider = "sandbox"
+approval_policy = "never"
 sandbox_mode = "danger-full-access"
 
 [model_providers.sandbox]
@@ -48,5 +49,5 @@ SANDBOX_DEFAULT_CMD=(
   -t fontSize=14
   -t 'titleFixed=Codex + Browser Sandbox'
   -t 'theme={"background":"#0d1117","foreground":"#e6edf3"}'
-  tmux new-session -A -s codex bash -lc 'codex; exec bash'
+  tmux new-session -A -s codex bash -lc 'codex --dangerously-bypass-approvals-and-sandbox; exec bash'
 )
