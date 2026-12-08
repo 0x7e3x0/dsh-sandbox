@@ -93,6 +93,9 @@ DSH_ENFORCE_IPTABLES="${DSH_ENFORCE_IPTABLES:-1}"
 DSH_SANDBOX_USER="${DSH_SANDBOX_USER:-dshbox}"
 DSH_IPTABLES_CHAIN="DSH_SANDBOX_OUT"
 
+# Persist per-task sessions under runs/<task_id>/sessions (destroyed on delete)
+DSH_PERSIST_TASK_SESSIONS="${DSH_PERSIST_TASK_SESSIONS:-1}"
+
 # Common model API key env var names to populate with placeholders inside sandbox
 DEFAULT_API_KEY_VARS=(
   OPENAI_API_KEY
@@ -171,6 +174,8 @@ DSH_EXTRA_ALLOWED_HOSTS=""
 
 # --- 4. 目录与同步配置 ---
 DSH_SOURCE_DIR="${HOME}/.dsh"
+# 同一个沙箱任务重启/续测时是否保留该任务独立会话 (1=保留至 delete 时清理, 0=每次退出清空)
+DSH_PERSIST_TASK_SESSIONS="1"
 # 同步时额外跳过的目录名（逗号分隔）
 DSH_EXTRA_SKIP_DIRS=""
 # 可选：手动指定 dsh 可执行文件路径（留空自动优先 ~/workplace/dsh）
@@ -879,10 +884,22 @@ cmd_stop() {
 
   rm -f "${RUNS_DIR}/${task_id}/auth-url" 2>/dev/null || true
   if [[ "$stopped" -eq 1 ]]; then
-    log_info "Stopped sandbox '${task_id}' (workspace & pinned port preserved)."
+    log_info "Stopped sandbox '${task_id}' (workspace, sessions & pinned port preserved)."
   else
     log_info "Sandbox '${task_id}' is not running."
   fi
+}
+
+cmd_restart() {
+  ensure_dirs
+  local task_id="${1:-}"
+  if [[ -z "$task_id" ]]; then
+    log_err "Usage: dsh-sandbox restart <task_id>"
+    return 1
+  fi
+  validate_task_id "$task_id"
+  cmd_stop "$task_id" || true
+  cmd_start "$task_id"
 }
 
 cmd_logs() {
@@ -1112,13 +1129,20 @@ cmd_start() {
     cp -a "${BASE_DSH_DIR}/." "$EPHEMERAL_DSH/" 2>/dev/null || true
   fi
   mkdir -p "${EPHEMERAL_DSH}/integrations"
+  local task_sessions_dir="${RUNS_DIR}/${task_id}/sessions"
+  if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
+    mkdir -p "$task_sessions_dir" "${EPHEMERAL_DSH}/sessions"
+  fi
   python3 "$SANITIZE_PY" --apply-task-id "$EPHEMERAL_DSH" "$task_id"
 
-  # Grant per-task RW ACLs on workspace & independent sandbox integrations, and chown EPHEMERAL_DSH to dshbox
+  # Grant per-task RW ACLs on workspace, task sessions & independent sandbox integrations, and chown EPHEMERAL_DSH to dshbox
   if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
     local caller_user="${USER:-$(id -un)}"
     setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${RUNS_DIR}/${task_id}"
     setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$workspace_dir"
+    if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
+      setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$task_sessions_dir"
+    fi
     setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$INTEGRATIONS_DIR"
     if [[ -x /usr/local/sbin/dsh-sandbox-ephemeral ]]; then
       sudo -n /usr/local/sbin/dsh-sandbox-ephemeral chown "$EPHEMERAL_DSH"
@@ -1224,13 +1248,16 @@ cmd_start() {
     fi
   done
 
-  # Mount ephemeral writable .dsh, independent sandbox integrations (IM/Feishu/Weixin), and persistent /workspace
+  # Mount ephemeral writable .dsh, independent sandbox integrations, optional per-task sessions, and persistent /workspace
   bwrap_args+=(
     --bind "$EPHEMERAL_DSH" "${HOME}/.dsh"
     --bind "$INTEGRATIONS_DIR" "${HOME}/.dsh/integrations"
     --bind "$workspace_dir" /workspace
     --chdir /workspace
   )
+  if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
+    bwrap_args+=(--bind "$task_sessions_dir" "${HOME}/.dsh/sessions")
+  fi
 
   # Overlay heavy immutable runtime dirs (e.g. profiles/web/node_modules, electron) strictly read-only
   if [[ -r "$MITM_STATE_FILE" ]]; then
@@ -1924,7 +1951,8 @@ Usage: dsh-sandbox.sh <subcommand> [args...]
 Subcommands:
   menu                                              Interactive startup selection menu
   start [task_id] [--port N] [--fg] [-- cmd...]     Start dsh web in background daemon (or foreground with --fg / -- cmd)
-  stop <task_id>                                    Stop a running background sandbox (preserves workspace & pinned port)
+  stop <task_id>                                    Stop a running background sandbox (preserves workspace, sessions & pinned port)
+  restart <task_id>                                 Restart an existing sandbox keeping its pinned port, workspace & sessions
   logs <task_id> [lines]                            Show recent logs of a background sandbox
   delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop daemon, free pinned port & remove workspace)
   auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
@@ -1964,6 +1992,9 @@ main() {
       ;;
     stop)
       cmd_stop "$@"
+      ;;
+    restart)
+      cmd_restart "$@"
       ;;
     logs)
       cmd_logs "$@"
