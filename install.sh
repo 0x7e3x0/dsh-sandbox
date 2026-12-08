@@ -65,12 +65,15 @@ fi
 # 4. Permissions, symlink & shell aliases
 chmod +x \
   "${SCRIPT_DIR}/dsh-sandbox.sh" \
-  "${SCRIPT_DIR}/sanitize_dsh.py" \
-  "${SCRIPT_DIR}/inject_key.py" \
-  "${SCRIPT_DIR}/llm_gateway.py" \
-  "${SCRIPT_DIR}/docker/entrypoint.sh" \
-  "${SCRIPT_DIR}/docker/tcp_forwarder.py" \
-  "${SCRIPT_DIR}/docker/socks5_bridge.py"
+  "${SCRIPT_DIR}/core/inject_key.py" \
+  "${SCRIPT_DIR}/core/llm_gateway.py" \
+  "${SCRIPT_DIR}/core/tcp_forwarder.py" \
+  "${SCRIPT_DIR}/core/socks5_bridge.py" \
+  "${SCRIPT_DIR}/images/base/entrypoint.sh" \
+  "${SCRIPT_DIR}/images/dsh/sanitize_dsh.py" \
+  "${SCRIPT_DIR}/images/dsh/hook.sh" \
+  "${SCRIPT_DIR}/images/codex/hook.sh" \
+  "${SCRIPT_DIR}/images/unsafe/hook.sh"
 
 mkdir -p "${HOME}/.local/bin"
 ln -sf "${SCRIPT_DIR}/dsh-sandbox.sh" "${HOME}/.local/bin/dsh-sandbox"

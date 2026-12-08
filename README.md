@@ -33,22 +33,54 @@
 
 ---
 
-## 目录结构
+## 目录结构（核心底座 + 可插拔应用 Profile）
 
 ```text
 dsh-sandbox/
-├── install.sh                    # 一键安装脚本（依赖 + 最新 gVisor runsc + 镜像构建 + 防火墙）
-├── Dockerfile                    # 自包含 dsh + Chromium + 核心插件镜像
-├── docker/
-│   ├── entrypoint.sh             # 容器入口：初始化配置、Chromium NSS CA 信任、启动 dsh web
-│   ├── profile-web-package.json  # 镜像内置 Web 插件清单
-│   └── tcp_forwarder.py          # 零依赖 asyncio TCP 转发器（LAN -> --internal 容器）
-├── dsh-sandbox.sh                # 主控脚本（build / sync / start / stop / restart / delete / auth / status / menu）
-├── llm_gateway.py                # Docker 网桥专用 LLM 反代网关（172.30.200.1:18090，仅放行 /v1/*）
-├── sanitize_dsh.py               # 只读脱敏与配置生成（输出 JSON 到内存管道）
-├── inject_key.py                 # mitmproxy 插件：全内网封禁、自定义黑名单、白名单 Key 注入与防外泄
+├── install.sh                       # 一键安装脚本（依赖 + 最新 gVisor runsc + 镜像构建 + 防火墙）
+├── dsh-sandbox.sh                   # 主控脚本（支持 --profile dsh|codex|unsafe|base）
+├── core/                            # 应用无关的强隔离底座
+│   ├── inject_key.py                # mitmproxy 插件：全内网封禁、自定义黑名单、Key 注入与防外泄
+│   ├── llm_gateway.py               # Docker 网桥专用 LLM 反代网关（172.30.200.1:18090，仅放行 /v1/*）
+│   ├── tcp_forwarder.py             # 零依赖 asyncio TCP 转发器（LAN -> --internal 容器）
+│   └── socks5_bridge.py             # 零依赖 HTTP-to-SOCKS5 出站代理桥接器
+├── images/                          # 分层镜像（共享 base 底座 + 可插拔应用层）
+│   ├── base/                        # 公共基础层：Node 22 + Python 3 + Chromium + NSS CA + 通用 entrypoint
+│   │   ├── Dockerfile
+│   │   └── entrypoint.sh
+│   ├── dsh/                         # dsh Web 应用层（默认 profile）
+│   │   ├── Dockerfile
+│   │   ├── hook.sh
+│   │   ├── profile-web-package.json
+│   │   └── sanitize_dsh.py
+│   ├── codex/                       # OpenAI Codex CLI 应用层（自动对接 18090 LLM 网关）
+│   │   ├── Dockerfile
+│   │   └── hook.sh
+│   └── unsafe/                      # 通用高危/安全测试 Shell 层（nmap/socat/tcpdump/Chromium）
+│       ├── Dockerfile
+│       └── hook.sh
 └── README.md
 ```
+
+### 可插拔 Profile 用法（dsh / codex / unsafe / 自定义）
+
+所有 Profile 自动共享同一套 **gVisor `runsc` + `--read-only` + `--internal` 无外网网桥 + `mitmproxy` 零内网例外 + `18090` LLM 网关 + Caido 抓包**：
+
+```bash
+# 构建指定 Profile（共享 base 缓存层，增量构建仅需数秒）
+dsh-sandbox build dsh              # 默认：构建 base + dsh
+dsh-sandbox build codex            # 构建 codex 沙箱镜像
+dsh-sandbox build unsafe           # 构建通用安全测试/高危命令沙箱镜像
+dsh-sandbox build all              # 一次性构建全部 Profile
+
+# 启动不同 Profile
+dsh-sandbox start ucloud                        # 默认 dsh（后台常驻 Web UI）
+dsh-sandbox start dev --profile codex           # 在 gVisor 沙箱中运行 codex（自动走 18090 LLM 网关）
+dsh-sandbox start lab --profile unsafe          # 进入高危测试交互式 Bash（流量全走 mitmproxy/Caido）
+dsh-sandbox start lab --profile unsafe -- nmap -sV example.com
+```
+
+> 扩展新工具（如 `claude-code`、`opencode` 等）：只需新建 `images/<name>/Dockerfile`（`FROM dsh-sandbox-base:latest`）和 `images/<name>/hook.sh`，然后 `dsh-sandbox build <name>` + `dsh-sandbox start <task> --profile <name>` 即可。
 
 ---
 

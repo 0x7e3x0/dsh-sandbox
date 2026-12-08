@@ -2,9 +2,10 @@
 # dsh-sandbox.sh - Docker + mitmproxy security testing sandbox controller for dsh
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-SANITIZE_PY="${SCRIPT_DIR}/sanitize_dsh.py"
-INJECT_PY="${SCRIPT_DIR}/inject_key.py"
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)"
+SANITIZE_PY="${SCRIPT_DIR}/images/dsh/sanitize_dsh.py"
+INJECT_PY="${SCRIPT_DIR}/core/inject_key.py"
 
 # Avoid getcwd warnings if caller's CWD was deleted
 cd /tmp 2>/dev/null || true
@@ -56,6 +57,8 @@ LOGS_DIR="${SANDBOX_ROOT}/logs"
 CERTS_DIR="${SANDBOX_ROOT}/certs"
 
 # Isolated Docker network, image & runtime settings (runsc=gVisor user-space kernel | runc=default)
+DSH_DEFAULT_PROFILE="${DSH_DEFAULT_PROFILE:-dsh}"
+DSH_BASE_IMAGE="${DSH_BASE_IMAGE:-dsh-sandbox-base:latest}"
 DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE:-dsh-sandbox:latest}"
 DSH_DOCKER_RUNTIME="${DSH_DOCKER_RUNTIME:-runsc}"
 DSH_DOCKER_NET="${DSH_DOCKER_NET:-dsh-sandbox-internal}"
@@ -63,12 +66,12 @@ DSH_DOCKER_BRIDGE="${DSH_DOCKER_BRIDGE:-br-dshbox}"
 DSH_DOCKER_SUBNET="${DSH_DOCKER_SUBNET:-172.30.200.0/24}"
 DSH_DOCKER_GATEWAY="${DSH_DOCKER_GATEWAY:-172.30.200.1}"
 DSH_DOCKER_SHM_SIZE="${DSH_DOCKER_SHM_SIZE:-512m}"
-TCP_FORWARDER_PY="${SCRIPT_DIR}/docker/tcp_forwarder.py"
-SOCKS5_BRIDGE_PY="${SCRIPT_DIR}/docker/socks5_bridge.py"
+TCP_FORWARDER_PY="${SCRIPT_DIR}/core/tcp_forwarder.py"
+SOCKS5_BRIDGE_PY="${SCRIPT_DIR}/core/socks5_bridge.py"
 SOCKS5_BRIDGE_PORT="${DSH_SOCKS5_BRIDGE_PORT:-18084}"
 SOCKS5_BRIDGE_PID_FILE="${STATE_DIR}/socks5-bridge.pid"
 SOCKS5_BRIDGE_LOG_FILE="${LOGS_DIR}/socks5-bridge.log"
-LLM_GW_PY="${SCRIPT_DIR}/llm_gateway.py"
+LLM_GW_PY="${SCRIPT_DIR}/core/llm_gateway.py"
 DSH_LLM_GW_PORT="${DSH_LLM_GW_PORT:-18090}"
 LLM_GW_PID_FILE="${STATE_DIR}/llm-gw.pid"
 LLM_GW_LOG_FILE="${LOGS_DIR}/llm-gateway.log"
@@ -642,8 +645,50 @@ ensure_docker_network() {
   fi
 }
 
+profile_image_name() {
+  local prof="${1:-$DSH_DEFAULT_PROFILE}"
+  case "$prof" in
+    dsh) printf '%s' "$DSH_DOCKER_IMAGE" ;;
+    base) printf '%s' "$DSH_BASE_IMAGE" ;;
+    *) printf 'dsh-sandbox-%s:latest' "$prof" ;;
+  esac
+}
+
+_build_single_profile() {
+  local prof="$1"
+  local ver="${2:-}"
+  local dockerfile="${SCRIPT_DIR}/images/${prof}/Dockerfile"
+  if [[ ! -f "$dockerfile" ]]; then
+    log_err "Profile '${prof}' not found (missing ${dockerfile}). Available under ${SCRIPT_DIR}/images/."
+    return 1
+  fi
+  local img
+  img="$(profile_image_name "$prof")"
+  local -a build_args=()
+  if [[ "$prof" != "base" ]]; then
+    build_args+=(--build-arg "BASE_IMAGE=${DSH_BASE_IMAGE}")
+  fi
+  if [[ -n "$ver" ]]; then
+    if [[ "$prof" == "dsh" ]]; then
+      build_args+=(--build-arg "DSH_VERSION=${ver}")
+    elif [[ "$prof" == "codex" ]]; then
+      build_args+=(--build-arg "CODEX_VERSION=${ver}")
+    fi
+  fi
+  if [[ -n "${HTTP_PROXY:-}" ]]; then
+    build_args+=(--build-arg "HTTP_PROXY=${HTTP_PROXY}")
+  fi
+  if [[ -n "${HTTPS_PROXY:-}" ]]; then
+    build_args+=(--build-arg "HTTPS_PROXY=${HTTPS_PROXY}")
+  fi
+  log_info "Building profile '${prof}' -> image '${img}'${ver:+ (version=${ver})}..."
+  DOCKER_BUILDKIT=0 docker build "${build_args[@]}" -f "$dockerfile" -t "$img" "$SCRIPT_DIR"
+  log_info "Built '${img}' successfully."
+}
+
 cmd_build() {
   require_cmd docker
+  local target_profile="dsh"
   local dsh_version=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -655,25 +700,40 @@ cmd_build() {
         dsh_version="${1#*=}"
         shift
         ;;
-      *)
-        log_err "Unknown option for build: $1 (supported: --version <ver>)"
+      --profile|-p)
+        target_profile="${2:-dsh}"
+        shift 2
+        ;;
+      -*)
+        log_err "Unknown option for build: $1 (usage: dsh-sandbox build [dsh|codex|unsafe|base|all] [--version <ver>])"
         return 1
+        ;;
+      *)
+        target_profile="$1"
+        shift
         ;;
     esac
   done
-  local -a build_args=()
-  if [[ -n "$dsh_version" ]]; then
-    build_args+=(--build-arg "DSH_VERSION=${dsh_version}")
+
+  if [[ "$target_profile" == "base" ]]; then
+    _build_single_profile "base" ""
+    return 0
   fi
-  if [[ -n "${HTTP_PROXY:-}" ]]; then
-    build_args+=(--build-arg "HTTP_PROXY=${HTTP_PROXY}")
+
+  # Always ensure base image is built (hits cache in <1s when unchanged)
+  _build_single_profile "base" ""
+
+  if [[ "$target_profile" == "all" ]]; then
+    local pdir pname
+    for pdir in "${SCRIPT_DIR}/images"/*; do
+      [[ -f "${pdir}/Dockerfile" ]] || continue
+      pname="$(basename "$pdir")"
+      [[ "$pname" == "base" ]] && continue
+      _build_single_profile "$pname" "$dsh_version"
+    done
+  else
+    _build_single_profile "$target_profile" "$dsh_version"
   fi
-  if [[ -n "${HTTPS_PROXY:-}" ]]; then
-    build_args+=(--build-arg "HTTPS_PROXY=${HTTPS_PROXY}")
-  fi
-  log_info "Building Docker image '${DSH_DOCKER_IMAGE}'${dsh_version:+ (dsh=${dsh_version})} from ${SCRIPT_DIR}..."
-  DOCKER_BUILDKIT=0 docker build "${build_args[@]}" -t "$DSH_DOCKER_IMAGE" "$SCRIPT_DIR"
-  log_info "Docker image '${DSH_DOCKER_IMAGE}' built successfully."
 }
 
 cmd_sync() {
@@ -1002,10 +1062,15 @@ run_docker_sandbox() {
   local task_id="$1"
   local task_port="$2"
   local workspace_dir="$3"
-  shift 3
+  local task_profile="$4"
+  shift 4
   local -a extra_cmd=("$@")
 
   ensure_docker_network
+
+  local task_image
+  task_image="$(profile_image_name "$task_profile")"
+  local llm_gw_url="http://${DSH_DOCKER_GATEWAY}:${DSH_LLM_GW_PORT}/v1"
 
   local unit_safe
   unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
@@ -1105,9 +1170,11 @@ run_docker_sandbox() {
   docker_args+=(
     -v "${task_integrations_dir}:/home/node/.dsh/integrations:rw"
     -e "DSH_IN_SANDBOX=1"
+    -e "DSH_SANDBOX_PROFILE=${task_profile}"
     -e "DSH_SANDBOX_TASK_ID=${task_id}"
     -e "DSH_SANDBOX_HOST=${DSH_WEB_HOST}"
     -e "DSH_SANDBOX_PORT=${task_port}"
+    -e "DSH_LLM_GW_URL=${llm_gw_url}"
     -e "HTTP_PROXY=${proxy_url}"
     -e "HTTPS_PROXY=${proxy_url}"
     -e "ALL_PROXY=${proxy_url}"
@@ -1146,22 +1213,24 @@ run_docker_sandbox() {
     docker_args+=(-e "${v}=${placeholder}")
   done
 
-  log_info "Runtime:   Docker (${DSH_DOCKER_IMAGE}, runtime=${DSH_DOCKER_RUNTIME:-runc}, read-only, --internal ${DSH_DOCKER_BRIDGE}, icc=false, cap-drop=ALL)"
-  log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
+  log_info "Runtime:   Docker (profile=${task_profile}, image=${task_image}, runtime=${DSH_DOCKER_RUNTIME:-runc}, read-only, --internal ${DSH_DOCKER_BRIDGE}, icc=false, cap-drop=ALL)"
+  if [[ "$task_profile" == "dsh" ]]; then
+    log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
+  fi
   log_info "Workspace: ${workspace_dir} -> /workspace"
-  log_info "Proxy:     ${proxy_url} (placeholder: ${placeholder})"
-  append_run_record "start" "$task_id" "$$" "$workspace_dir" "docker:${cname}" "true" "0" "$task_port"
+  log_info "Proxy:     ${proxy_url} | LLM Gateway: ${llm_gw_url} (placeholder: ${placeholder})"
+  append_run_record "start" "$task_id" "$$" "$workspace_dir" "docker:${cname}:${task_profile}" "true" "0" "$task_port"
 
   set +e
-  if [[ ${#extra_cmd[@]} -gt 0 ]]; then
+  if [[ ${#extra_cmd[@]} -gt 0 || "$task_profile" != "dsh" ]]; then
     local -a tty_flags=(-i)
     [[ -t 0 ]] && tty_flags+=(-t)
-    docker run "${tty_flags[@]}" "${docker_args[@]}" "$DSH_DOCKER_IMAGE" "${extra_cmd[@]}"
+    docker run "${tty_flags[@]}" "${docker_args[@]}" "$task_image" "${extra_cmd[@]}"
     local rc=$?
   else
-    # Run container detached on --internal bridge, start TCP forwarder on host, stream logs & capture auth URL
+    # Run dsh web container detached on --internal bridge, start TCP forwarder on host, stream logs & capture auth URL
     local cid=""
-    cid="$(docker run -d "${docker_args[@]}" "$DSH_DOCKER_IMAGE")"
+    cid="$(docker run -d "${docker_args[@]}" "$task_image")"
     local rc=$?
     if [[ "$rc" -eq 0 && -n "$cid" ]]; then
       local cip=""
@@ -1214,6 +1283,7 @@ cmd_start() {
   require_cmd python3
 
   local task_id=""
+  local task_profile=""
   local requested_port="${DSH_WEB_PORT:-}"
   local foreground=0
   local is_daemon_worker=0
@@ -1221,6 +1291,18 @@ cmd_start() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --profile|-p)
+        if [[ $# -lt 2 ]]; then
+          log_err "--profile requires a profile name (e.g. dsh, codex, unsafe, base)"
+          return 1
+        fi
+        task_profile="$2"
+        shift 2
+        ;;
+      --profile=*)
+        task_profile="${1#*=}"
+        shift
+        ;;
       --fg|--foreground)
         foreground=1
         shift
@@ -1281,6 +1363,19 @@ cmd_start() {
 
   local workspace_dir="${RUNS_DIR}/${task_id}/workspace"
   mkdir -p "$workspace_dir"
+  local profile_file="${RUNS_DIR}/${task_id}/profile"
+  if [[ -z "$task_profile" ]]; then
+    if [[ -r "$profile_file" ]]; then
+      task_profile="$(cat "$profile_file" 2>/dev/null | tr -d '[:space:]')"
+    fi
+    task_profile="${task_profile:-$DSH_DEFAULT_PROFILE}"
+  fi
+  printf '%s\n' "$task_profile" > "$profile_file"
+  if [[ "$task_profile" != "dsh" ]]; then
+    foreground=1
+  fi
+  local task_image
+  task_image="$(profile_image_name "$task_profile")"
 
   # If default background dsh web mode and task is already running, show its live auth URL
   if [[ "$foreground" -eq 0 && "$is_daemon_worker" -eq 0 ]]; then
@@ -1292,8 +1387,8 @@ cmd_start() {
   fi
 
   # Fail-closed check for Docker image, gVisor runtime & bridge firewall
-  if ! docker image inspect "$DSH_DOCKER_IMAGE" >/dev/null 2>&1; then
-    log_err "Docker image '${DSH_DOCKER_IMAGE}' not found. Run 'dsh-sandbox build' first."
+  if ! docker image inspect "$task_image" >/dev/null 2>&1; then
+    log_err "Docker image '${task_image}' for profile '${task_profile}' not found. Run 'dsh-sandbox build ${task_profile}' first."
     return 1
   fi
   if [[ -n "${DSH_DOCKER_RUNTIME:-}" && "$DSH_DOCKER_RUNTIME" != "runc" ]]; then
@@ -1338,9 +1433,9 @@ cmd_start() {
         -E "DSH_WEB_HOST=${DSH_WEB_HOST}" \
         -E "DSH_ENFORCE_IPTABLES=${DSH_ENFORCE_IPTABLES}" \
         -E "DSH_MITM_PORT=${MITM_PORT}" \
-        -- "$self_script" start --_daemon-worker --port "$task_port" "$task_id" >/dev/null
+        -- "$self_script" start --_daemon-worker --profile "$task_profile" --port "$task_port" "$task_id" >/dev/null
     else
-      nohup setsid "$self_script" start --_daemon-worker --port "$task_port" "$task_id" \
+      nohup setsid "$self_script" start --_daemon-worker --profile "$task_profile" --port "$task_port" "$task_id" \
         </dev/null >> "$log_file" 2>&1 &
     fi
 
@@ -1373,7 +1468,7 @@ cmd_start() {
     fi
   fi
 
-  run_docker_sandbox "$task_id" "$task_port" "$workspace_dir" "${extra_cmd[@]}"
+  run_docker_sandbox "$task_id" "$task_port" "$workspace_dir" "$task_profile" "${extra_cmd[@]}"
 }
 
 cmd_shell() {
@@ -2079,16 +2174,17 @@ Usage: dsh-sandbox <subcommand> [args...]
 
 Subcommands:
   menu                                              Interactive startup selection menu
-  start [task_id] [--port N] [--fg] [-- cmd...]     Start dsh web in background Docker sandbox (or foreground with --fg / -- cmd)
+  start [task_id] [--profile dsh|codex|unsafe|base] [--port N] [--fg] [-- cmd...]
+                                                    Start a sandbox (dsh runs in background; codex/unsafe/base run interactively)
   stop <task_id>                                    Stop a running sandbox (preserves workspace, home, sessions & pinned port)
-  restart <task_id>                                 Restart an existing sandbox keeping its pinned port, workspace, home & sessions
+  restart <task_id>                                 Restart an existing sandbox keeping its profile, pinned port, workspace & home
   logs <task_id> [lines]                            Show recent logs of a background sandbox
   shell|exec <task_id> [-- cmd...]                  Open an interactive bash shell (or run cmd) inside a running sandbox container
   delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop container, free pinned port & remove all task data)
   auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
   config [show|edit|path]                           View or edit unified config file (~/.dsh-sandbox/sandbox.env)
   caido <install|enable|disable|start|stop|restart|status>  Manage Caido auditing proxy service & upstream chaining
-  build [--version <ver>]                           Build or rebuild the isolated Docker sandbox image (optional dsh version)
+  build [dsh|codex|unsafe|base|all] [--version <ver>]       Build layered Docker sandbox image(s)
   setup-firewall                                    Configure reboot-persistent Docker bridge firewall (br-dshbox -> mitmproxy only)
   sync                                              Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
   status                                            Show mitmproxy status, firewall guard, workspaces, pinned ports, runs, and audit
