@@ -2,6 +2,22 @@
 if [[ -n "${DSH_LLM_GW_URL:-}" ]]; then
   export OPENAI_BASE_URL="${OPENAI_BASE_URL:-${DSH_LLM_GW_URL}}"
   export OPENAI_API_BASE="${OPENAI_API_BASE:-${DSH_LLM_GW_URL}}"
+  # Auto-configure ~/.codex/config.toml on first launch so codex uses the Docker-bridge LLM gateway out of the box
+  mkdir -p "${HOME}/.codex"
+  if [[ ! -f "${HOME}/.codex/config.toml" ]]; then
+    _codex_model="${DSH_CODEX_MODEL:-deepseek-v4.1-flash}"
+    cat > "${HOME}/.codex/config.toml" <<EOF
+model = "${_codex_model}"
+model_provider = "sandbox"
+
+[model_providers.sandbox]
+name = "Sandbox LLM Gateway"
+base_url = "${DSH_LLM_GW_URL}"
+env_key = "OPENAI_API_KEY"
+wire_api = "chat"
+EOF
+    unset _codex_model
+  fi
 fi
 
 CONTAINER_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"

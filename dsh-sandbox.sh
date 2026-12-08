@@ -58,6 +58,7 @@ CERTS_DIR="${SANDBOX_ROOT}/certs"
 
 # Isolated Docker network, image & runtime settings (runsc=gVisor user-space kernel | runc=default)
 DSH_DEFAULT_PROFILE="${DSH_DEFAULT_PROFILE:-dsh}"
+SANDBOX_NEW_API_MODELS="${SANDBOX_NEW_API_MODELS:-deepseek-v4.1-flash}"
 DSH_BASE_IMAGE="${DSH_BASE_IMAGE:-dsh-sandbox-base:latest}"
 DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE:-dsh-sandbox:latest}"
 DSH_DOCKER_RUNTIME="${DSH_DOCKER_RUNTIME:-runsc}"
@@ -1175,6 +1176,7 @@ run_docker_sandbox() {
     -e "DSH_SANDBOX_HOST=${DSH_WEB_HOST}"
     -e "DSH_SANDBOX_PORT=${task_port}"
     -e "DSH_LLM_GW_URL=${llm_gw_url}"
+    -e "DSH_CODEX_MODEL=${DSH_CODEX_MODEL:-${SANDBOX_NEW_API_MODELS%%,*}}"
     -e "HTTP_PROXY=${proxy_url}"
     -e "HTTPS_PROXY=${proxy_url}"
     -e "ALL_PROXY=${proxy_url}"
@@ -1642,8 +1644,10 @@ if runs_dir.exists():
                         live_str = "ACTIVE"
             unit_safe = re.sub(r"[^A-Za-z0-9_-]", "_", t)
             cname = f"dsh-sandbox-{unit_safe}"
+            prof_file = runs_dir / t / "profile"
+            prof_name = prof_file.read_text(encoding="utf-8").strip() if prof_file.is_file() else "dsh"
             m_str = f"  [{docker_metrics[cname]}]" if cname in docker_metrics else ""
-            print(f"    - {t:<20} port={port_str:<5} [{live_str:<6}]  ({count} item(s) in workspace){m_str}")
+            print(f"    - {t:<18} ({prof_name:<6}) port={port_str:<5} [{live_str:<6}]  ({count} item(s)){m_str}")
     else:
         print("    (none)")
 else:
@@ -2007,10 +2011,10 @@ cmd_menu() {
   while true; do
     [[ -t 1 ]] && clear
     printf '====================================================\n'
-    printf '   dsh 安全测试沙箱 快速启动菜单 (Docker + mitmproxy)\n'
+    printf '   dsh 安全测试沙箱 快速启动菜单 (Docker + gVisor + mitmproxy)\n'
     printf '====================================================\n'
     printf '  [1] 正常模式 (退出菜单进入 Shell，后台沙箱继续运行)\n'
-    printf '  [2] 启动新安全测试沙箱 (后台常驻)\n'
+    printf '  [2] 启动新安全测试沙箱 (支持 dsh / codex / unsafe)\n'
     printf '  [3] 启动/续测已有沙箱 (运行中则直接显示链接)\n'
     printf '  [4] 停止运行中沙箱 (保留 workspace 与固化端口)\n'
     printf '  [5] 查看状态看板与外泄审计\n'
@@ -2029,10 +2033,12 @@ cmd_menu() {
         return 0
         ;;
       2)
-        local tid=""
+        local tid="" tprof=""
         read -r -p "输入任务名 task_id (留空自动生成): " tid || continue
+        read -r -p "选择 Profile [dsh/codex/unsafe] (默认 dsh): " tprof || continue
+        tprof="${tprof:-dsh}"
         [[ -t 1 ]] && clear
-        cmd_start ${tid:+"$tid"} || true
+        cmd_start --profile "$tprof" ${tid:+"$tid"} || true
         menu_pause
         ;;
       3)
