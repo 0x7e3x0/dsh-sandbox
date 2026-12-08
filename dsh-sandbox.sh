@@ -144,6 +144,7 @@ cmd_setup_firewall() {
 
   local caller_user="${USER:-$(id -un)}"
   local fw_script="/usr/local/sbin/dsh-sandbox-firewall"
+  local eph_script="/usr/local/sbin/dsh-sandbox-ephemeral"
   local fw_service="/etc/systemd/system/dsh-sandbox-firewall.service"
   local sudoers_file="/etc/sudoers.d/dsh-sandbox"
 
@@ -205,20 +206,54 @@ EOF
   sudo systemctl enable --now dsh-sandbox-firewall.service >/dev/null
   log_info "Enabled reboot-persistent systemd service: dsh-sandbox-firewall.service"
 
-  # 4. Scoped sudoers rule: allow caller to run ONLY bwrap as dshbox and check firewall status
+  # 4. Install tightly-scoped ephemeral chown/destroy helper so dshbox owns its entire
+  #    ephemeral .dsh copy with pure original modes (prevents EPERM/mode-660 on any plugin)
+  sudo tee "$eph_script" >/dev/null <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+action="\${1:-}"
+target="\${2:-}"
+if [[ ! "\$target" =~ ^/tmp/dsh-ephemeral-[A-Za-z0-9._-]+$ ]]; then
+  echo "Refusing unsafe ephemeral path: \$target" >&2
+  exit 2
+fi
+if [[ -L "\$target" ]]; then
+  echo "Refusing symlink: \$target" >&2
+  exit 2
+fi
+case "\$action" in
+  chown)
+    [[ -d "\$target" ]] || exit 2
+    chown -R "${DSH_SANDBOX_USER}:${DSH_SANDBOX_USER}" "\$target"
+    setfacl -R -b "\$target" 2>/dev/null || true
+    ;;
+  destroy)
+    [[ -e "\$target" ]] && rm -rf -- "\$target"
+    ;;
+  *)
+    echo "Usage: \$0 <chown|destroy> /tmp/dsh-ephemeral-..." >&2
+    exit 2
+    ;;
+esac
+EOF
+  sudo chmod 755 "$eph_script"
+
+  # 5. Scoped sudoers rule: allow caller to run ONLY bwrap as dshbox, check firewall, and chown/destroy ephemeral dirs
   local tmp_sudoers
   tmp_sudoers="$(mktemp)"
   cat > "$tmp_sudoers" <<EOF
 # Managed by dsh-sandbox setup-firewall
 ${caller_user} ALL=(${DSH_SANDBOX_USER}) NOPASSWD: /usr/bin/bwrap
 ${caller_user} ALL=(root) NOPASSWD: /usr/sbin/iptables -C OUTPUT -m owner --uid-owner ${DSH_SANDBOX_USER} -j ${DSH_IPTABLES_CHAIN}
+${caller_user} ALL=(root) NOPASSWD: ${eph_script} chown /tmp/dsh-ephemeral-*
+${caller_user} ALL=(root) NOPASSWD: ${eph_script} destroy /tmp/dsh-ephemeral-*
 EOF
   sudo install -m 440 -o root -g root "$tmp_sudoers" "$sudoers_file"
   rm -f "$tmp_sudoers"
   sudo visudo -cf "$sudoers_file" >/dev/null
   log_info "Installed scoped sudoers rule at ${sudoers_file}."
 
-  # 5. Grant minimal traverse/read-only ACLs so dshbox can run dsh WITHOUT exposing ~/.ssh or ~/.dsh secrets
+  # 6. Grant minimal traverse/read-only ACLs so dshbox can run dsh WITHOUT exposing ~/.ssh or ~/.dsh secrets
   setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$HOME"
   setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$SANDBOX_ROOT"
   setfacl -m "u:${DSH_SANDBOX_USER}:rx" "$CERTS_DIR" "$RUNS_DIR"
@@ -230,6 +265,12 @@ EOF
     [[ -d "${HOME}/.local/bin" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/bin"
     [[ -d "${HOME}/.local/lib" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/.local/lib"
     [[ -d "${HOME}/.local/lib/node_modules" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/lib/node_modules"
+  fi
+
+  # Read-only access to patched dsh installation in ~/workplace/dsh (if present)
+  if [[ -d "${HOME}/workplace/dsh" ]]; then
+    setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/workplace"
+    setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/workplace/dsh"
   fi
 
   # Auto-detected node runtime prefix (e.g. ~/.hermes/node) — traverse parent only, read-only on node dir
@@ -683,7 +724,13 @@ cmd_start() {
     local rc=$?
     if [[ "${CLEANED_UP:-0}" -eq 0 ]]; then
       CLEANED_UP=1
-      rm -rf "${EPHEMERAL_DSH:-}" 2>/dev/null || true
+      if [[ -n "${EPHEMERAL_DSH:-}" && -e "${EPHEMERAL_DSH}" ]]; then
+        if [[ -x /usr/local/sbin/dsh-sandbox-ephemeral ]]; then
+          sudo -n /usr/local/sbin/dsh-sandbox-ephemeral destroy "$EPHEMERAL_DSH" 2>/dev/null || rm -rf "$EPHEMERAL_DSH" 2>/dev/null || true
+        else
+          rm -rf "$EPHEMERAL_DSH" 2>/dev/null || true
+        fi
+      fi
       rm -f "${ACTIVE_AUTH_URL_FILE:-}" 2>/dev/null || true
       append_run_record "stop" "${ACTIVE_TASK_ID:-unknown}" "$$" "${ACTIVE_WORKSPACE_DIR:-}" "${EPHEMERAL_DSH:-}" "${ACTIVE_SYSTEMD_SCOPED:-false}" "$rc" "${ACTIVE_TASK_PORT:-}" || true
       log_info "Task '${ACTIVE_TASK_ID:-unknown}' (port=${ACTIVE_TASK_PORT:-?}) exited (code=${rc}); ephemeral .dsh destroyed. Workspace preserved at: ${ACTIVE_WORKSPACE_DIR:-}"
@@ -697,13 +744,16 @@ cmd_start() {
   fi
   python3 "$SANITIZE_PY" --apply-task-id "$EPHEMERAL_DSH" "$task_id"
 
-  # Grant per-task RW ACLs to dedicated sandbox user (while caller keeps full cleanup rights)
+  # Grant per-task RW ACLs on workspace and transfer full ownership of EPHEMERAL_DSH to dshbox
   if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
     local caller_user="${USER:-$(id -un)}"
     setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${RUNS_DIR}/${task_id}"
     setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$workspace_dir"
-    setfacl -R -m "u:${DSH_SANDBOX_USER}:rwX" "$EPHEMERAL_DSH"
-    setfacl -R -d -m "u:${DSH_SANDBOX_USER}:rwX,u:${caller_user}:rwX" "$EPHEMERAL_DSH"
+    if [[ -x /usr/local/sbin/dsh-sandbox-ephemeral ]]; then
+      sudo -n /usr/local/sbin/dsh-sandbox-ephemeral chown "$EPHEMERAL_DSH"
+    else
+      setfacl -R -m "u:${DSH_SANDBOX_USER}:rwX" "$EPHEMERAL_DSH"
+    fi
   fi
 
   local placeholder="sk-sandbox-${task_id}"
@@ -754,14 +804,30 @@ cmd_start() {
     bwrap_args+=(--ro-bind-try "$tc" "$tc")
   done
 
-  # Auto-detect dsh & node binary locations (resolving symlinks, e.g. ~/.hermes/node/bin/node)
+  # Auto-detect patched dsh binary (prefer DSH_BIN -> ~/workplace/dsh -> PATH) & node runtime
   local dsh_bin=""
+  if [[ -n "${DSH_BIN:-}" && -x "${DSH_BIN}" ]]; then
+    dsh_bin="${DSH_BIN}"
+  elif [[ -x "${HOME}/workplace/dsh/node_modules/.bin/dsh" ]]; then
+    dsh_bin="${HOME}/workplace/dsh/node_modules/.bin/dsh"
+  elif command -v dsh >/dev/null 2>&1; then
+    dsh_bin="$(command -v dsh)"
+  fi
+
+  if [[ -d "${HOME}/workplace/dsh" ]]; then
+    bwrap_args+=(--ro-bind-try "${HOME}/workplace/dsh" "${HOME}/workplace/dsh")
+  fi
+
   local runtime_bin
   for runtime_bin in dsh node; do
-    if command -v "$runtime_bin" >/dev/null 2>&1; then
-      local bin_path bin_real bin_dir bin_prefix
+    local bin_path=""
+    if [[ "$runtime_bin" == "dsh" ]]; then
+      bin_path="$dsh_bin"
+    elif command -v "$runtime_bin" >/dev/null 2>&1; then
       bin_path="$(command -v "$runtime_bin")"
-      [[ "$runtime_bin" == "dsh" ]] && dsh_bin="$bin_path"
+    fi
+    if [[ -n "$bin_path" ]]; then
+      local bin_real bin_dir bin_prefix
       bin_real="$(readlink -f "$bin_path" 2>/dev/null || printf '%s' "$bin_path")"
       bin_dir="$(dirname "$bin_real")"
       bin_prefix="$(dirname "$bin_dir")"
@@ -770,7 +836,7 @@ cmd_start() {
         case "$mount_target" in
           /|/usr|/usr/*|/bin|/sbin|/opt|/opt/*|/usr/local|/usr/local/*|"$HOME")
             ;;
-          "${HOME}/.local"|"${HOME}/.local"/*|"${HOME}/.nvm"/*|"${HOME}/.pyenv"/*|"${HOME}/.cargo"/*|"${HOME}/.uv"/*|"${HOME}/.npm-global"/*)
+          "${HOME}/.local"|"${HOME}/.local"/*|"${HOME}/.nvm"/*|"${HOME}/.pyenv"/*|"${HOME}/.cargo"/*|"${HOME}/.uv"/*|"${HOME}/.npm-global"/*|"${HOME}/workplace/dsh"|"${HOME}/workplace/dsh"/*)
             ;;
           *)
             # Only mount bin_prefix if it ends with a bin dir (e.g. ~/.hermes/node for .../node/bin/node)
@@ -859,34 +925,14 @@ cmd_start() {
   done
 
   # Determine entrypoint command inside sandbox
-  local -a target_cmd=()
+  local -a exec_cmd=()
   if [[ ${#extra_cmd[@]} -gt 0 ]]; then
-    target_cmd=("${extra_cmd[@]}")
+    exec_cmd=("${extra_cmd[@]}")
   elif [[ -n "$dsh_bin" ]]; then
-    target_cmd=("dsh" "web" "--host" "$DSH_WEB_HOST" "--port" "$task_port" "--no-open")
+    exec_cmd=("$dsh_bin" "web" "--host" "$DSH_WEB_HOST" "--port" "$task_port" "--no-open")
   else
     log_warn "'dsh' binary not found in PATH; launching interactive /bin/bash inside sandbox."
-    target_cmd=("/bin/bash" "-i")
-  fi
-
-  # When running as dedicated dshbox user, ensure ephemeral private files are
-  # owned by dshbox with strict mode 0600 (no ACL mask) so dsh plugins can chmod/read them.
-  local -a exec_cmd=("${target_cmd[@]}")
-  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
-    exec_cmd=(
-      /bin/bash -c
-      'umask 077
-       for f in "$HOME/.dsh/.credentials.yaml" "$HOME/.dsh/mobile-access/installation-id"; do
-         if [ -f "$f" ]; then
-           cp "$f" "${f}.box"
-           setfacl -b "${f}.box" 2>/dev/null || true
-           chmod 600 "${f}.box"
-           mv -f "${f}.box" "$f"
-         fi
-       done
-       exec "$@"'
-      _ "${target_cmd[@]}"
-    )
+    exec_cmd=("/bin/bash" "-i")
   fi
 
   # Check if systemd-run --user --scope is available for 4C8G cgroup limits
@@ -1244,7 +1290,15 @@ cmd_delete() {
   fi
 
   # Remove ephemeral dirs and task directory (releases pinned port + workspace)
-  rm -rf /tmp/dsh-ephemeral-"${task_id}"-* 2>/dev/null || true
+  local eph_left
+  for eph_left in /tmp/dsh-ephemeral-"${task_id}"-*; do
+    [[ -e "$eph_left" ]] || continue
+    if [[ -x /usr/local/sbin/dsh-sandbox-ephemeral ]]; then
+      sudo -n /usr/local/sbin/dsh-sandbox-ephemeral destroy "$eph_left" 2>/dev/null || rm -rf "$eph_left" 2>/dev/null || true
+    else
+      rm -rf "$eph_left" 2>/dev/null || true
+    fi
+  done
   rm -rf "$task_dir"
   append_run_record "delete" "$task_id" "$$" "${task_dir}/workspace" "" "false" "0" "${task_port/-/}" || true
   log_info "Deleted sandbox '${task_id}' (released port ${task_port} and removed ${task_dir})."
