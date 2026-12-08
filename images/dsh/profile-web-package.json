@@ -4,7 +4,6 @@
   "dependencies": {
     "dsh-context": "0.91.1",
     "dsh-cost-meter": "1.9.106",
-    "dsh-ego-browser": "0.15.3",
     "dshmarket": "1.86.1",
     "@michengai/dsh-skills-manager": "1.5.8"
   },
@@ -18,8 +17,7 @@
         "dshmarket",
         "dsh-context",
         "dsh-cost-meter",
-        "@michengai/dsh-skills-manager",
-        "dsh-ego-browser"
+        "@michengai/dsh-skills-manager"
       ]
     }
   }

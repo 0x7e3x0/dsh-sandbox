@@ -70,10 +70,12 @@ chmod +x \
   "${SCRIPT_DIR}/core/tcp_forwarder.py" \
   "${SCRIPT_DIR}/core/socks5_bridge.py" \
   "${SCRIPT_DIR}/images/base/entrypoint.sh" \
+  "${SCRIPT_DIR}/images/browser/start-vnc.sh" \
+  "${SCRIPT_DIR}/images/browser/hook.sh" \
   "${SCRIPT_DIR}/images/dsh/sanitize_dsh.py" \
   "${SCRIPT_DIR}/images/dsh/hook.sh" \
   "${SCRIPT_DIR}/images/codex/hook.sh" \
-  "${SCRIPT_DIR}/images/unsafe/hook.sh"
+  "${SCRIPT_DIR}/images/codex-browser/hook.sh"
 
 mkdir -p "${HOME}/.local/bin"
 ln -sf "${SCRIPT_DIR}/dsh-sandbox.sh" "${HOME}/.local/bin/dsh-sandbox"

@@ -1,0 +1,26 @@
+{
+  "name": "dsh-profile-web",
+  "private": true,
+  "dependencies": {
+    "dsh-context": "0.91.1",
+    "dsh-cost-meter": "1.9.106",
+    "dsh-ego-browser": "0.15.3",
+    "dshmarket": "1.86.1",
+    "@michengai/dsh-skills-manager": "1.5.8"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "@deepseek-ai/dsh-experimental-plugin-market-bundle",
+        "@deepseek-ai/dsh-experimental-session-titles-bundle",
+        "dshmarket",
+        "dsh-context",
+        "dsh-cost-meter",
+        "@michengai/dsh-skills-manager",
+        "dsh-ego-browser"
+      ]
+    }
+  }
+}

@@ -44,40 +44,41 @@ dsh-sandbox/
 │   ├── llm_gateway.py               # Docker 网桥专用 LLM 反代网关（172.30.200.1:18090，仅放行 /v1/*）
 │   ├── tcp_forwarder.py             # 零依赖 asyncio TCP 转发器（LAN -> --internal 容器）
 │   └── socks5_bridge.py             # 零依赖 HTTP-to-SOCKS5 出站代理桥接器
-├── images/                          # 分层镜像（共享 base 底座 + 可插拔应用层）
-│   ├── base/                        # 公共基础层：Node 22 + Python 3 + Chromium + NSS CA + 通用 entrypoint
-│   │   ├── Dockerfile
-│   │   └── entrypoint.sh
-│   ├── dsh/                         # dsh Web 应用层（默认 profile）
-│   │   ├── Dockerfile
-│   │   ├── hook.sh
-│   │   ├── profile-web-package.json
-│   │   └── sanitize_dsh.py
-│   ├── codex/                       # OpenAI Codex CLI 应用层（自动对接 18090 LLM 网关）
-│   │   ├── Dockerfile
-│   │   └── hook.sh
-│   └── unsafe/                      # 通用高危/安全测试 Shell 层（nmap/socat/tcpdump/Chromium）
-│       ├── Dockerfile
-│       └── hook.sh
+├── images/                          # 分层镜像（共享 base / browser 底座 + 5 种标准应用镜像）
+│   ├── base/                        # 公共基础层：Node 22 + Python 3 + ttyd + tmux（无浏览器）
+│   ├── browser/                     # 独立浏览器层（noVNC）：FROM base + Chromium + Xvfb + fluxbox + x11vnc + noVNC
+│   ├── dsh/                         # 轻量 dsh Web 层（无浏览器）：FROM base + @deepseek-ai/dsh
+│   ├── dsh-browser/                 # 默认全功能 dsh + Agent 浏览器（维持现状）：FROM browser + dsh + dsh-ego-browser
+│   ├── codex/                       # 轻量 Codex CLI（ttyd Web 终端）：FROM base + @openai/codex
+│   └── codex-browser/               # Codex（ttyd Web 终端）+ Chromium（noVNC 桌面）：FROM browser + @openai/codex
 └── README.md
 ```
 
-### 可插拔 Profile 用法（dsh / codex / unsafe / 自定义）
+### 5 种可插拔镜像与用法
 
-所有 Profile 自动共享同一套 **gVisor `runsc` + `--read-only` + `--internal` 无外网网桥 + `mitmproxy` 零内网例外 + `18090` LLM 网关 + Caido 抓包**：
+| Profile | 镜像名 | 界面与能力 |
+| :--- | :--- | :--- |
+| **`dsh-browser`**（默认） | `dsh-sandbox:latest` | `dsh web` + Agent 浏览器（维持现状） |
+| **`dsh`** | `dsh-sandbox-dsh:latest` | 轻量 `dsh web`（不含浏览器，省内存） |
+| **`codex`** | `dsh-sandbox-codex:latest` | `codex` CLI + `ttyd`/`tmux` Web 终端（自动对接 `18090` LLM 网关） |
+| **`codex-browser`** | `dsh-sandbox-codex-browser:latest` | `codex` Web 终端（`<port>`）+ Chromium noVNC 桌面（`<port+100>`） |
+| **`browser`** | `dsh-sandbox-browser:latest` | 纯隔离 Chromium 浏览器（noVNC 桌面访问，流量全走 `mitmproxy`/Caido） |
 
 ```bash
-# 构建指定 Profile（共享 base 缓存层，增量构建仅需数秒）
-dsh-sandbox build dsh              # 默认：构建 base + dsh
-dsh-sandbox build codex            # 构建 codex 沙箱镜像
-dsh-sandbox build unsafe           # 构建通用安全测试/高危命令沙箱镜像
-dsh-sandbox build all              # 一次性构建全部 Profile
+# 按需构建（自动复用 base / browser 缓存层）
+dsh-sandbox build dsh-browser      # 默认：构建 base -> browser -> dsh-browser
+dsh-sandbox build dsh              # 构建轻量 dsh
+dsh-sandbox build codex            # 构建轻量 codex
+dsh-sandbox build codex-browser    # 构建 codex + noVNC 浏览器
+dsh-sandbox build browser          # 构建纯 noVNC 隔离浏览器
+dsh-sandbox build all              # 一次性构建全部 5 种镜像
 
-# 启动不同 Profile（全部默认后台常驻，自带浏览器 Web UI + 随机认证链接）
-dsh-sandbox start ucloud                        # 默认 dsh（Web UI: http://<IP>:19100/?token=...）
-dsh-sandbox start dev --profile codex           # Codex Web 终端（ttyd+tmux: http://<IP>:191xx/t/<token>/，自动走 18090 LLM 网关）
-dsh-sandbox start lab --profile unsafe          # Unsafe Web 终端（ttyd+tmux: http://<IP>:191xx/t/<token>/，流量全走 mitmproxy/Caido）
-dsh-sandbox start lab --profile unsafe -- nmap -sV example.com   # 前台单次执行命令
+# 启动不同 Profile（全部默认后台常驻，自动输出认证访问链接）
+dsh-sandbox start ucloud                                # 默认 dsh-browser（http://<IP>:19100/?token=...）
+dsh-sandbox start lite --profile dsh                    # 轻量 dsh
+dsh-sandbox start dev --profile codex                   # Codex Web 终端（http://<IP>:191xx/t/<token>/）
+dsh-sandbox start dev2 --profile codex-browser          # Codex Web 终端 + noVNC 浏览器双链接
+dsh-sandbox start web --profile browser                 # 纯隔离浏览器 noVNC（http://<IP>:191xx/vnc.html?...）
 ```
 
 > 扩展新工具（如 `claude-code`、`opencode` 等）：只需新建 `images/<name>/Dockerfile`（`FROM dsh-sandbox-base:latest`）和 `images/<name>/hook.sh`，然后 `dsh-sandbox build <name>` + `dsh-sandbox start <task> --profile <name>` 即可。

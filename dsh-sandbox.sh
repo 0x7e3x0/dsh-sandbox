@@ -57,9 +57,10 @@ LOGS_DIR="${SANDBOX_ROOT}/logs"
 CERTS_DIR="${SANDBOX_ROOT}/certs"
 
 # Isolated Docker network, image & runtime settings (runsc=gVisor user-space kernel | runc=default)
-DSH_DEFAULT_PROFILE="${DSH_DEFAULT_PROFILE:-dsh}"
+DSH_DEFAULT_PROFILE="${DSH_DEFAULT_PROFILE:-dsh-browser}"
 SANDBOX_NEW_API_MODELS="${SANDBOX_NEW_API_MODELS:-deepseek-v4.1-flash}"
 DSH_BASE_IMAGE="${DSH_BASE_IMAGE:-dsh-sandbox-base:latest}"
+DSH_BROWSER_IMAGE="${DSH_BROWSER_IMAGE:-dsh-sandbox-browser:latest}"
 DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE:-dsh-sandbox:latest}"
 DSH_DOCKER_RUNTIME="${DSH_DOCKER_RUNTIME:-runsc}"
 DSH_DOCKER_NET="${DSH_DOCKER_NET:-dsh-sandbox-internal}"
@@ -649,8 +650,9 @@ ensure_docker_network() {
 profile_image_name() {
   local prof="${1:-$DSH_DEFAULT_PROFILE}"
   case "$prof" in
-    dsh) printf '%s' "$DSH_DOCKER_IMAGE" ;;
+    dsh-browser) printf '%s' "$DSH_DOCKER_IMAGE" ;;
     base) printf '%s' "$DSH_BASE_IMAGE" ;;
+    browser) printf '%s' "$DSH_BROWSER_IMAGE" ;;
     *) printf 'dsh-sandbox-%s:latest' "$prof" ;;
   esac
 }
@@ -660,21 +662,27 @@ _build_single_profile() {
   local ver="${2:-}"
   local dockerfile="${SCRIPT_DIR}/images/${prof}/Dockerfile"
   if [[ ! -f "$dockerfile" ]]; then
-    log_err "Profile '${prof}' not found (missing ${dockerfile}). Available under ${SCRIPT_DIR}/images/."
+    log_err "Profile '${prof}' not found (missing ${dockerfile}). Available: dsh, dsh-browser, codex, codex-browser, browser, base."
     return 1
   fi
   local img
   img="$(profile_image_name "$prof")"
   local -a build_args=()
-  if [[ "$prof" != "base" ]]; then
-    build_args+=(--build-arg "BASE_IMAGE=${DSH_BASE_IMAGE}")
-  fi
+  case "$prof" in
+    dsh-browser|codex-browser)
+      build_args+=(--build-arg "BASE_IMAGE=${DSH_BROWSER_IMAGE}")
+      ;;
+    base)
+      ;;
+    *)
+      build_args+=(--build-arg "BASE_IMAGE=${DSH_BASE_IMAGE}")
+      ;;
+  esac
   if [[ -n "$ver" ]]; then
-    if [[ "$prof" == "dsh" ]]; then
-      build_args+=(--build-arg "DSH_VERSION=${ver}")
-    elif [[ "$prof" == "codex" ]]; then
-      build_args+=(--build-arg "CODEX_VERSION=${ver}")
-    fi
+    case "$prof" in
+      dsh|dsh-browser) build_args+=(--build-arg "DSH_VERSION=${ver}") ;;
+      codex|codex-browser) build_args+=(--build-arg "CODEX_VERSION=${ver}") ;;
+    esac
   fi
   if [[ -n "${HTTP_PROXY:-}" ]]; then
     build_args+=(--build-arg "HTTP_PROXY=${HTTP_PROXY}")
@@ -689,7 +697,7 @@ _build_single_profile() {
 
 cmd_build() {
   require_cmd docker
-  local target_profile="dsh"
+  local target_profile="dsh-browser"
   local dsh_version=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -702,11 +710,11 @@ cmd_build() {
         shift
         ;;
       --profile|-p)
-        target_profile="${2:-dsh}"
+        target_profile="${2:-dsh-browser}"
         shift 2
         ;;
       -*)
-        log_err "Unknown option for build: $1 (usage: dsh-sandbox build [dsh|codex|unsafe|base|all] [--version <ver>])"
+        log_err "Unknown option for build: $1 (usage: dsh-sandbox build [dsh|dsh-browser|codex|codex-browser|browser|base|all] [--version <ver>])"
         return 1
         ;;
       *)
@@ -721,17 +729,21 @@ cmd_build() {
     return 0
   fi
 
-  # Always ensure base image is built (hits cache in <1s when unchanged)
   _build_single_profile "base" ""
+  if [[ "$target_profile" == "browser" ]]; then
+    _build_single_profile "browser" ""
+    return 0
+  fi
 
   if [[ "$target_profile" == "all" ]]; then
-    local pdir pname
-    for pdir in "${SCRIPT_DIR}/images"/*; do
-      [[ -f "${pdir}/Dockerfile" ]] || continue
-      pname="$(basename "$pdir")"
-      [[ "$pname" == "base" ]] && continue
-      _build_single_profile "$pname" "$dsh_version"
+    _build_single_profile "browser" ""
+    local p
+    for p in dsh dsh-browser codex codex-browser; do
+      _build_single_profile "$p" "$dsh_version"
     done
+  elif [[ "$target_profile" == "dsh-browser" || "$target_profile" == "codex-browser" ]]; then
+    _build_single_profile "browser" ""
+    _build_single_profile "$target_profile" "$dsh_version"
   else
     _build_single_profile "$target_profile" "$dsh_version"
   fi
@@ -1101,10 +1113,12 @@ run_docker_sandbox() {
   ACTIVE_TASK_PORT="$task_port"
   ACTIVE_WORKSPACE_DIR="$workspace_dir"
   ACTIVE_AUTH_URL_FILE="${RUNS_DIR}/${task_id}/auth-url"
+  ACTIVE_VNC_URL_FILE="${RUNS_DIR}/${task_id}/vnc-url"
   ACTIVE_PID_FILE="${RUNS_DIR}/${task_id}/sandbox.pid"
   ACTIVE_DOCKER_NAME="$cname"
   ACTIVE_FWD_PID=""
-  rm -f "$ACTIVE_AUTH_URL_FILE" 2>/dev/null || true
+  ACTIVE_VNC_FWD_PID=""
+  rm -f "$ACTIVE_AUTH_URL_FILE" "$ACTIVE_VNC_URL_FILE" 2>/dev/null || true
   printf '%s\n' "$$" > "$ACTIVE_PID_FILE"
 
   cleanup_docker_sandbox() {
@@ -1114,13 +1128,16 @@ run_docker_sandbox() {
       if [[ -n "${ACTIVE_FWD_PID:-}" ]]; then
         kill "$ACTIVE_FWD_PID" 2>/dev/null || true
       fi
+      if [[ -n "${ACTIVE_VNC_FWD_PID:-}" ]]; then
+        kill "$ACTIVE_VNC_FWD_PID" 2>/dev/null || true
+      fi
       if [[ -n "${ACTIVE_DOCKER_NAME:-}" ]]; then
         docker rm -f "$ACTIVE_DOCKER_NAME" >/dev/null 2>&1 || true
       fi
       if [[ -n "${EPHEMERAL_DSH:-}" && -e "$EPHEMERAL_DSH" ]]; then
         rm -rf "$EPHEMERAL_DSH" 2>/dev/null || true
       fi
-      rm -f "${ACTIVE_AUTH_URL_FILE:-}" "${ACTIVE_PID_FILE:-}" 2>/dev/null || true
+      rm -f "${ACTIVE_AUTH_URL_FILE:-}" "${ACTIVE_VNC_URL_FILE:-}" "${ACTIVE_PID_FILE:-}" 2>/dev/null || true
       append_run_record "stop" "${ACTIVE_TASK_ID:-unknown}" "$$" "${ACTIVE_WORKSPACE_DIR:-}" "docker:${ACTIVE_DOCKER_NAME:-}" "true" "$rc" "${ACTIVE_TASK_PORT:-}" || true
       log_info "Docker sandbox '${ACTIVE_TASK_ID:-unknown}' (port=${ACTIVE_TASK_PORT:-?}) exited (code=${rc}). Workspace preserved at: ${ACTIVE_WORKSPACE_DIR:-}"
     fi
@@ -1175,6 +1192,7 @@ run_docker_sandbox() {
     -e "DSH_SANDBOX_TASK_ID=${task_id}"
     -e "DSH_SANDBOX_HOST=${DSH_WEB_HOST}"
     -e "DSH_SANDBOX_PORT=${task_port}"
+    -e "DSH_SANDBOX_VNC_PORT=$((task_port + 100))"
     -e "DSH_LLM_GW_URL=${llm_gw_url}"
     -e "DSH_CODEX_MODEL=${DSH_CODEX_MODEL:-${SANDBOX_NEW_API_MODELS%%,*}}"
     -e "HTTP_PROXY=${proxy_url}"
@@ -1241,6 +1259,12 @@ run_docker_sandbox() {
         python3 "$TCP_FORWARDER_PY" "$DSH_WEB_HOST" "$task_port" "$cip" "$task_port" &
         ACTIVE_FWD_PID="$!"
         log_info "TCP forwarder ready: ${DSH_WEB_HOST}:${task_port} -> ${cip}:${task_port} (PID ${ACTIVE_FWD_PID})"
+        if [[ "$task_profile" == "codex-browser" ]]; then
+          local vnc_port=$((task_port + 100))
+          python3 "$TCP_FORWARDER_PY" "$DSH_WEB_HOST" "$vnc_port" "$cip" "$vnc_port" &
+          ACTIVE_VNC_FWD_PID="$!"
+          log_info "VNC forwarder ready: ${DSH_WEB_HOST}:${vnc_port} -> ${cip}:${vnc_port} (PID ${ACTIVE_VNC_FWD_PID})"
+        fi
       else
         log_warn "Could not resolve container IP for ${cname}; Web UI forwarding unavailable."
       fi
@@ -1250,25 +1274,36 @@ import os, re, sys
 from pathlib import Path
 
 auth_file = Path(sys.argv[1])
-web_host = sys.argv[2]
-pat = re.compile(r"(https?://)([^/\s:]+)(:[0-9]+(?:/t/[A-Za-z0-9._-]+/|[^\s]*(?:\?|&)token=[A-Za-z0-9._-]+))")
+vnc_file = Path(sys.argv[2])
+web_host = sys.argv[3]
+profile = sys.argv[4]
+pat_main = re.compile(r"(https?://)([^/\s:]+)(:[0-9]+(?:/t/[A-Za-z0-9._-]+/|[^\s]*(?:\?|&)token=[A-Za-z0-9._-]+))")
+pat_vnc = re.compile(r"(https?://)([^/\s:]+)(:[0-9]+/vnc\.html\?[^\s]+)")
+def write_secret_url(path: Path, url: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(url + "\n")
+    except OSError:
+        pass
 try:
     for line in sys.stdin:
         sys.stdout.write(line)
         sys.stdout.flush()
-        m = pat.search(line)
+        m = pat_main.search(line)
         if m:
-            url = f"{m.group(1)}{web_host}{m.group(3)}"
-            try:
-                auth_file.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(str(auth_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(url + "\n")
-            except OSError:
-                pass
+            write_secret_url(auth_file, f"{m.group(1)}{web_host}{m.group(3)}")
+        mv = pat_vnc.search(line)
+        if mv:
+            vurl = f"{mv.group(1)}{web_host}{mv.group(3)}"
+            if profile == "browser":
+                write_secret_url(auth_file, vurl)
+            else:
+                write_secret_url(vnc_file, vurl)
 except (KeyboardInterrupt, BrokenPipeError):
     pass
-' "$ACTIVE_AUTH_URL_FILE" "$DSH_WEB_HOST"
+' "$ACTIVE_AUTH_URL_FILE" "$ACTIVE_VNC_URL_FILE" "$DSH_WEB_HOST" "$task_profile"
       rc="${PIPESTATUS[0]}"
     fi
   fi
@@ -1457,6 +1492,9 @@ cmd_start() {
       printf '  Sandbox "%s" 已在后台常驻启动! (Docker)\n' "$task_id"
       printf '====================================================\n'
       printf '  认证访问:  %s\n' "$(cat "$auth_file")"
+      if [[ -s "${RUNS_DIR}/${task_id}/vnc-url" ]]; then
+        printf '  浏览器VNC: %s\n' "$(cat "${RUNS_DIR}/${task_id}/vnc-url")"
+      fi
       printf '  工作空间:  %s -> /workspace\n' "$workspace_dir"
       printf '  隔离模式:  Docker --internal (%s, icc=false) -> %s:%s\n' "$DSH_DOCKER_BRIDGE" "$MITM_HOST" "$MITM_PORT"
       printf '  查看日志:  dsh-sandbox logs %s\n' "$task_id"
@@ -1764,6 +1802,11 @@ def show_sandboxes(target_task: str = ""):
                 url = af.read_text(encoding="utf-8").strip()
                 state = "ACTIVE" if alive else "stale/stopped"
                 print(f"  - {tid:<18} [{state}]  {url}")
+                vf = d / "vnc-url"
+                if vf.is_file():
+                    vurl = vf.read_text(encoding="utf-8").strip()
+                    if vurl:
+                        print(f"    {'':<18} [VNC]     {vurl}")
                 found = True
             elif target_task:
                 state = "ACTIVE (waiting for auth URL)" if alive else "stopped"
@@ -2014,7 +2057,7 @@ cmd_menu() {
     printf '   dsh 安全测试沙箱 快速启动菜单 (Docker + gVisor + mitmproxy)\n'
     printf '====================================================\n'
     printf '  [1] 正常模式 (退出菜单进入 Shell，后台沙箱继续运行)\n'
-    printf '  [2] 启动新安全测试沙箱 (支持 dsh / codex / unsafe)\n'
+    printf '  [2] 启动新安全测试沙箱 (dsh-browser / dsh / codex / codex-browser / browser)\n'
     printf '  [3] 启动/续测已有沙箱 (运行中则直接显示链接)\n'
     printf '  [4] 停止运行中沙箱 (保留 workspace 与固化端口)\n'
     printf '  [5] 查看状态看板与外泄审计\n'
@@ -2035,8 +2078,8 @@ cmd_menu() {
       2)
         local tid="" tprof=""
         read -r -p "输入任务名 task_id (留空自动生成): " tid || continue
-        read -r -p "选择 Profile [dsh/codex/unsafe] (默认 dsh): " tprof || continue
-        tprof="${tprof:-dsh}"
+        read -r -p "选择 Profile [dsh-browser/dsh/codex/codex-browser/browser] (默认 dsh-browser): " tprof || continue
+        tprof="${tprof:-dsh-browser}"
         [[ -t 1 ]] && clear
         cmd_start --profile "$tprof" ${tid:+"$tid"} || true
         menu_pause
@@ -2180,17 +2223,18 @@ Usage: dsh-sandbox <subcommand> [args...]
 
 Subcommands:
   menu                                              Interactive startup selection menu
-  start [task_id] [--profile dsh|codex|unsafe|base] [--port N] [--fg] [-- cmd...]
-                                                    Start a sandbox (dsh runs in background; codex/unsafe/base run interactively)
+  start [task_id] [--profile dsh-browser|dsh|codex|codex-browser|browser|base] [--port N] [--fg] [-- cmd...]
+                                                    Start a sandbox (Web UI / VNC daemon by default; --fg for foreground)
   stop <task_id>                                    Stop a running sandbox (preserves workspace, home, sessions & pinned port)
   restart <task_id>                                 Restart an existing sandbox keeping its profile, pinned port, workspace & home
   logs <task_id> [lines]                            Show recent logs of a background sandbox
   shell|exec <task_id> [-- cmd...]                  Open an interactive bash shell (or run cmd) inside a running sandbox container
   delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop container, free pinned port & remove all task data)
-  auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
+  auth [task_id|normal]                             Show dsh web / Codex / VNC authentication URLs (normal & sandboxes)
   config [show|edit|path]                           View or edit unified config file (~/.dsh-sandbox/sandbox.env)
   caido <install|enable|disable|start|stop|restart|status>  Manage Caido auditing proxy service & upstream chaining
-  build [dsh|codex|unsafe|base|all] [--version <ver>]       Build layered Docker sandbox image(s)
+  build [dsh-browser|dsh|codex|codex-browser|browser|base|all] [--version <ver>]
+                                                    Build layered Docker sandbox image(s)
   setup-firewall                                    Configure reboot-persistent Docker bridge firewall (br-dshbox -> mitmproxy only)
   sync                                              Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
   status                                            Show mitmproxy status, firewall guard, workspaces, pinned ports, runs, and audit
