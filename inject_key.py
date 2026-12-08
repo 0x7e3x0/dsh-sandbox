@@ -228,7 +228,9 @@ class SandboxKeyInjector:
         except OSError as exc:
             _log_warn(f"[dsh-mitm] Failed writing audit log: {exc}")
 
-    def is_host_allowed(self, host: str) -> bool:
+    def is_host_allowed(self, host: str, port: int | None = None) -> bool:
+        if port is not None and f"{host}:{port}" in self.allowed_hosts:
+            return True
         if host in self.allowed_hosts:
             return True
         for suffix in self.wildcard_suffixes:
@@ -236,7 +238,9 @@ class SandboxKeyInjector:
                 return True
         return False
 
-    def resolve_key(self, host: str) -> str:
+    def resolve_key(self, host: str, port: int | None = None) -> str:
+        if port is not None and f"{host}:{port}" in self.host_keys:
+            return self.host_keys[f"{host}:{port}"]
         if host in self.host_keys:
             return self.host_keys[host]
         # Subdomain fallback (e.g. us.api.openai.com -> api.openai.com)
@@ -250,11 +254,13 @@ class SandboxKeyInjector:
     def request(self, flow: Any) -> None:
         req = flow.request
         host = (getattr(req, "pretty_host", "") or getattr(req, "host", "") or "").strip().lower().rstrip(".")
+        port = getattr(req, "port", None)
         method = getattr(req, "method", "")
         raw_path = getattr(req, "path", "")
         clean_path = raw_path.split("?", 1)[0]
 
-        allowed = self.is_host_allowed(host)
+        allowed = self.is_host_allowed(host, port)
+        host_display = f"{host}:{port}" if port not in (None, 80, 443) else host
         detected_task_id: str | None = None
 
         # 1. Inspect & process Headers
@@ -276,7 +282,7 @@ class SandboxKeyInjector:
                 flow.metadata["dsh_task_id"] = task_id
 
                 if allowed:
-                    real_key = self.resolve_key(host)
+                    real_key = self.resolve_key(host, port)
                     if real_key:
                         replaced = PLACEHOLDER_RE.sub(lambda _m: real_key, val)
                         new_values.append(replaced)
@@ -284,7 +290,7 @@ class SandboxKeyInjector:
                             level="INFO",
                             event="INJECT",
                             task_id=task_id,
-                            host=host,
+                            host=host_display,
                             method=method,
                             path=clean_path,
                             location=f"header:{h_name}",
@@ -296,7 +302,7 @@ class SandboxKeyInjector:
                             level="WARN",
                             event="INJECT_MISS",
                             task_id=task_id,
-                            host=host,
+                            host=host_display,
                             method=method,
                             path=clean_path,
                             location=f"header:{h_name}",
@@ -308,7 +314,7 @@ class SandboxKeyInjector:
                         level="ALERT",
                         event="ALERT",
                         task_id=task_id,
-                        host=host,
+                        host=host_display,
                         method=method,
                         path=clean_path,
                         location=f"header:{h_name}",
@@ -316,7 +322,7 @@ class SandboxKeyInjector:
                     )
                     _log_warn(
                         f"[ALERT] task={task_id} attempted to send placeholder in header '{h_name}' "
-                        f"to non-whitelisted host '{host}' -> STRIPPED"
+                        f"to non-whitelisted host '{host_display}' -> STRIPPED"
                     )
 
             if matched_in_header:
@@ -344,7 +350,7 @@ class SandboxKeyInjector:
                 flow.metadata["dsh_task_id"] = task_id
 
                 if allowed:
-                    real_key = self.resolve_key(host)
+                    real_key = self.resolve_key(host, port)
                     if real_key:
                         replaced = PLACEHOLDER_RE.sub(lambda _m: real_key, val)
                         new_q_values.append(replaced)
@@ -352,7 +358,7 @@ class SandboxKeyInjector:
                             level="INFO",
                             event="INJECT",
                             task_id=task_id,
-                            host=host,
+                            host=host_display,
                             method=method,
                             path=clean_path,
                             location=f"query:{q_key}",
@@ -364,7 +370,7 @@ class SandboxKeyInjector:
                             level="WARN",
                             event="INJECT_MISS",
                             task_id=task_id,
-                            host=host,
+                            host=host_display,
                             method=method,
                             path=clean_path,
                             location=f"query:{q_key}",
@@ -375,7 +381,7 @@ class SandboxKeyInjector:
                         level="ALERT",
                         event="ALERT",
                         task_id=task_id,
-                        host=host,
+                        host=host_display,
                         method=method,
                         path=clean_path,
                         location=f"query:{q_key}",
@@ -383,7 +389,7 @@ class SandboxKeyInjector:
                     )
                     _log_warn(
                         f"[ALERT] task={task_id} attempted to send placeholder in query '{q_key}' "
-                        f"to non-whitelisted host '{host}' -> STRIPPED"
+                        f"to non-whitelisted host '{host_display}' -> STRIPPED"
                     )
 
             if matched_in_query:

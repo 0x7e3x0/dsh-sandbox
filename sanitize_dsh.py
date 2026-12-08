@@ -127,6 +127,7 @@ DEFAULT_ALLOWED_HOSTS = {
     "qianfan.baidubce.com",
     "api.githubcopilot.com",
     "models.inference.ai.azure.com",
+    "192.168.123.201:3000",
 }
 
 ENV_PROVIDER_HOST_MAP = {
@@ -246,8 +247,8 @@ def extract_host(raw: Any) -> str | None:
     if not val or " " in val:
         return None
     if not re.match(r"^https?://", val, re.IGNORECASE):
-        if "." in val and "/" not in val and ":" not in val:
-            val = "https://" + val
+        if "." in val and "/" not in val:
+            val = "http://" + val
         else:
             return None
     try:
@@ -257,6 +258,9 @@ def extract_host(raw: Any) -> str | None:
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
         return None
+    port = parsed.port
+    if port is not None and port not in (80, 443):
+        return f"{host}:{port}"
     return host
 
 
@@ -844,17 +848,38 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+DEFAULT_NEW_API_BASE_URL = "http://192.168.123.201:3000/v1"
+DEFAULT_NEW_API_MODELS = "deepseek-v4.1-flash"
+
 DEFAULT_STRIP_MODEL_ENTRIES = {
     "llm-pi-ai",
     "agent-default-model",
 }
 
 
-def sanitize_cordis_models_and_plugins(base_dir: Path) -> None:
+def load_sandbox_env(sandbox_env_file: Path) -> dict[str, str]:
+    env_map: dict[str, str] = {}
+    if not (sandbox_env_file.is_file() and not sandbox_env_file.is_symlink()):
+        return env_map
+    try:
+        for line in sandbox_env_file.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['\"]?(.+?)['\"]?\s*(?:#.*)?$", line)
+            if m:
+                env_map[m.group(1)] = m.group(2).strip()
+    except OSError:
+        pass
+    return env_map
+
+
+def sanitize_cordis_models_and_plugins(
+    base_dir: Path,
+    new_api_base_url: str,
+    new_api_models: list[str],
+) -> None:
     """
     Do NOT inherit host model configs into the sandbox (unless DSH_INHERIT_MODELS=1).
-    Strips host model provider entries (llm-pi-ai, agent-default-model) and disables
-    built-in deepseek-official plugins (llm-deepseek, llm-deepseek-account) ONLY in base.dsh.
+    Strips host model provider entries, disables deepseek-official plugins, and
+    injects a clean sandbox-only `new-api` provider pointing to new_api_base_url.
     """
     if yaml is None:
         return
@@ -891,20 +916,48 @@ def sanitize_cordis_models_and_plugins(base_dir: Path) -> None:
             if pid not in seen_ids:
                 new_data.append({"id": pid, "disabled": True})
 
+        if not inherit_models and new_api_base_url and new_api_models:
+            model_entries = [{"id": m, "name": m} for m in new_api_models]
+            new_data.append({
+                "id": "llm-pi-ai",
+                "name": "@deepseek-ai/dsh-llm-pi-ai",
+                "config": {
+                    "providers": {
+                        "new-api": {
+                            "apiKeyEnv": "NEW_API_API_KEY",
+                            "api": "openai-completions",
+                            "baseURL": new_api_base_url,
+                            "models": model_entries,
+                        }
+                    }
+                },
+            })
+            new_data.append({
+                "id": "agent-default-model",
+                "name": "@deepseek-ai/dsh-agent-default-model",
+                "config": {
+                    "provider": "new-api",
+                    "model": new_api_models[0],
+                },
+            })
+
         patch_file.write_text(
             yaml.safe_dump(new_data, sort_keys=False, allow_unicode=True),
             encoding="utf-8",
         )
 
 
-def clear_inherited_credentials(base_dir: Path) -> None:
-    """Clear host credential refs & records in base.dsh/.credentials.yaml when DSH_INHERIT_MODELS=0."""
+def clear_inherited_credentials(base_dir: Path, placeholder: str) -> None:
+    """Clear host credential refs & records in base.dsh/.credentials.yaml and wire NEW_API_API_KEY placeholder."""
     if os.environ.get("DSH_INHERIT_MODELS", "0") == "1" or yaml is None:
         return
     cred_file = base_dir / ".credentials.yaml"
     if cred_file.is_file() and not cred_file.is_symlink():
         cred_file.write_text(
-            yaml.safe_dump({"version": 1, "records": {}, "refs": {}}, sort_keys=False),
+            yaml.safe_dump(
+                {"version": 1, "records": {}, "refs": {"NEW_API_API_KEY": placeholder}},
+                sort_keys=False,
+            ),
             encoding="utf-8",
         )
 
@@ -929,32 +982,44 @@ def main(argv: list[str] | None = None) -> int:
     ro_overlays = copy_dsh_readonly(src, dst, skip_dirs)
 
     inherit_models = os.environ.get("DSH_INHERIT_MODELS", "0") == "1"
-    sanitize_cordis_models_and_plugins(dst)
-    clear_inherited_credentials(dst)
+    sandbox_env = load_sandbox_env(dst.parent / "sandbox.env")
+    new_api_base_url = (
+        sandbox_env.get("NEW_API_BASE_URL")
+        or os.environ.get("SANDBOX_NEW_API_BASE_URL")
+        or DEFAULT_NEW_API_BASE_URL
+    ).strip()
+    raw_models = (
+        sandbox_env.get("SANDBOX_NEW_API_MODELS")
+        or os.environ.get("SANDBOX_NEW_API_MODELS")
+        or DEFAULT_NEW_API_MODELS
+    )
+    new_api_models = [m.strip() for m in re.split(r"[,;\s]+", raw_models) if m.strip()]
+
+    sanitize_cordis_models_and_plugins(dst, new_api_base_url, new_api_models)
+    clear_inherited_credentials(dst, args.placeholder)
 
     collector = SecretCollector(placeholder=args.placeholder)
     collector.ro_overlay_dirs = ro_overlays
+    new_api_authority = extract_host(new_api_base_url)
+    if new_api_authority:
+        collector.register_host(new_api_authority)
     if inherit_models:
         collector.collect_from_env()
     sanitize_tree(dst, collector)
 
-    # Load optional sandbox-only keys from ~/.dsh-sandbox/sandbox.env (read-only, never written into base.dsh)
-    sandbox_env_file = dst.parent / "sandbox.env"
-    if sandbox_env_file.is_file() and not sandbox_env_file.is_symlink():
-        try:
-            for line in sandbox_env_file.read_text(encoding="utf-8").splitlines():
-                m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['\"]?(.+?)['\"]?\s*(?:#.*)?$", line)
-                if not m:
-                    continue
-                k, v = m.group(1), m.group(2).strip()
-                if URL_FIELD_RE.match(k):
-                    collector.register_host(extract_host(v))
-                elif (is_secret_field_name(k) or ENV_KEY_NAME_RE.match(k.upper())) and is_real_secret(v):
-                    collector.register_key(v, infer_host_from_context(k), key_name=k)
-                    if ENV_KEY_NAME_RE.match(k.upper()):
-                        collector.env_key_names.add(k.upper())
-        except OSError:
-            pass
+    # Load sandbox-only keys from ~/.dsh-sandbox/sandbox.env (in-memory only, never written to base.dsh)
+    for k, v in sandbox_env.items():
+        if URL_FIELD_RE.match(k):
+            collector.register_host(extract_host(v))
+        elif (is_secret_field_name(k) or ENV_KEY_NAME_RE.match(k.upper())) and is_real_secret(v):
+            target_host = None
+            if k.upper() in ("NEW_API_API_KEY", "NEW_API_KEY", "SANDBOX_NEW_API_KEY"):
+                target_host = new_api_authority
+            if not target_host:
+                target_host = infer_host_from_context(k) or new_api_authority
+            collector.register_key(v, target_host, key_name=k)
+            if ENV_KEY_NAME_RE.match(k.upper()):
+                collector.env_key_names.add(k.upper())
 
     payload = collector.to_payload()
     # Emit JSON ONLY to stdout so parent script can pipe directly into mitmproxy memory
