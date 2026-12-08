@@ -106,7 +106,7 @@ DSH_ENFORCE_IPTABLES="${DSH_ENFORCE_IPTABLES:-1}"
 
 # mitmproxy egress blacklist: block all private/internal IPs except DSH_ALLOW_PRIVATE_HOSTS
 DSH_BLOCK_PRIVATE_IPS="${DSH_BLOCK_PRIVATE_IPS:-1}"
-DSH_ALLOW_PRIVATE_HOSTS="${DSH_ALLOW_PRIVATE_HOSTS:-192.168.123.223,192.168.123.201:3000}"
+DSH_ALLOW_PRIVATE_HOSTS="${DSH_ALLOW_PRIVATE_HOSTS:-192.168.123.201:3000}"
 DSH_BLOCKED_HOSTS="${DSH_BLOCKED_HOSTS:-}"
 
 # Persist per-task home/storages/sessions under runs/<task_id>/ (destroyed on delete)
@@ -212,7 +212,7 @@ DSH_ENFORCE_IPTABLES="1"
 # 禁止 mitmproxy 访问所有内网/环回/私有地址（含 DNS 解析到内网 IP 的域名）
 DSH_BLOCK_PRIVATE_IPS="1"
 # 允许代理放行的内网例外 IP/域名（逗号分隔，建议精确到 host:port 防跳板绕过）
-DSH_ALLOW_PRIVATE_HOSTS="192.168.123.223,192.168.123.201:3000"
+DSH_ALLOW_PRIVATE_HOSTS="192.168.123.201:3000"
 # 额外禁止访问的黑名单（逗号分隔，支持域名、*.通配、IP、CIDR）
 DSH_BLOCKED_HOSTS=""
 EOF
