@@ -19,10 +19,13 @@ Features:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,6 +39,82 @@ except ImportError:  # pragma: no cover - allows syntax/unit checks outside mitm
 PLACEHOLDER_RE = re.compile(r"sk-sandbox-([A-Za-z0-9._-]+)")
 REDACTED_MARKER = "[REDACTED_BY_SANDBOX_PROXY]"
 REDACTED_MARKER_BYTES = REDACTED_MARKER.encode("utf-8")
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _normalize_host(raw: str) -> str:
+    h = (raw or "").strip().lower().rstrip(".")
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h
+
+
+def _parse_host_rules(csv_str: str) -> tuple[set[str], list[str], list[ipaddress.IPv4Network | ipaddress.IPv6Network]]:
+    exact: set[str] = set()
+    wildcards: list[str] = []
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in re.split(r"[\s,;]+", csv_str or ""):
+        norm = _normalize_host(item)
+        if not norm:
+            continue
+        if norm.startswith("*."):
+            wildcards.append(norm[1:])  # ".example.com"
+            continue
+        # Try IP or CIDR (only when no :port suffix on IPv4)
+        try:
+            net = ipaddress.ip_network(norm, strict=False)
+            networks.append(net)
+            exact.add(norm)
+            continue
+        except ValueError:
+            pass
+        exact.add(norm)
+    return exact, wildcards, networks
+
+
+def _is_private_or_internal_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in CGNAT_NET:
+        return True
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _match_host_rules(
+    host: str,
+    port: int | None,
+    exact: set[str],
+    wildcards: list[str],
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    h = _normalize_host(host)
+    if not h:
+        return False
+    if port is not None and f"{h}:{port}" in exact:
+        return True
+    if h in exact:
+        return True
+    for suffix in wildcards:
+        if h.endswith(suffix) and len(h) > len(suffix):
+            return True
+    if networks:
+        try:
+            ip_obj = ipaddress.ip_address(h)
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                ip_obj = ip_obj.ipv4_mapped
+            for net in networks:
+                if ip_obj.version == net.version and ip_obj in net:
+                    return True
+        except ValueError:
+            pass
+    return False
 
 
 def _utc_now() -> str:
@@ -74,7 +153,20 @@ class SandboxKeyInjector:
                 str(Path.home() / ".dsh-sandbox" / "logs" / "mitm-audit.jsonl"),
             )
         )
+        self.block_private_ips: bool = os.environ.get("DSH_BLOCK_PRIVATE_IPS", "1").strip() == "1"
+        self.allow_private_exact, self.allow_private_wildcards, self.allow_private_nets = _parse_host_rules(
+            os.environ.get("DSH_ALLOW_PRIVATE_HOSTS", "")
+        )
+        self.blocked_exact, self.blocked_wildcards, self.blocked_nets = _parse_host_rules(
+            os.environ.get("DSH_BLOCKED_HOSTS", "")
+        )
+        self._dns_cache: dict[str, tuple[float, list[str]]] = {}
         self._load_secrets_from_memory()
+        _log_info(
+            f"[dsh-mitm] Egress policy: block_private_ips={self.block_private_ips}, "
+            f"allow_private={sorted(self.allow_private_exact)}, "
+            f"blocked_hosts={len(self.blocked_exact) + len(self.blocked_wildcards)}"
+        )
 
     def _load_secrets_from_memory(self) -> None:
         raw_payload = ""
@@ -251,16 +343,142 @@ class SandboxKeyInjector:
                 return self.host_keys[candidate]
         return self.default_key
 
+    def _resolve_ips_cached(self, host: str) -> list[str]:
+        now = time.monotonic()
+        cached = self._dns_cache.get(host)
+        if cached is not None and now - cached[0] < 60.0:
+            return cached[1]
+        ips: list[str] = []
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            seen: set[str] = set()
+            for info in infos:
+                addr = info[4][0]
+                if addr and addr not in seen:
+                    seen.add(addr)
+                    ips.append(addr)
+        except OSError:
+            pass
+        if len(self._dns_cache) > 2048:
+            self._dns_cache.clear()
+        self._dns_cache[host] = (now, ips)
+        return ips
+
+    def check_blocked(self, host: str, port: int | None = None, extra_hosts: tuple[str, ...] = ()) -> str | None:
+        candidates: list[str] = []
+        for raw in (host, *extra_hosts):
+            h = _normalize_host(raw)
+            if h and h not in candidates:
+                candidates.append(h)
+
+        # 1. Explicit custom blacklist (DSH_BLOCKED_HOSTS)
+        if self.blocked_exact or self.blocked_wildcards or self.blocked_nets:
+            for h in candidates:
+                if _match_host_rules(h, port, self.blocked_exact, self.blocked_wildcards, self.blocked_nets):
+                    return f"matched DSH_BLOCKED_HOSTS ({h})"
+
+        if not self.block_private_ips:
+            return None
+
+        # 2. Private/internal IP & hostname protection (with DSH_ALLOW_PRIVATE_HOSTS exceptions)
+        for h in candidates:
+            if _match_host_rules(h, port, self.allow_private_exact, self.allow_private_wildcards, self.allow_private_nets):
+                continue
+
+            if h == "localhost" or h.endswith(".localhost") or h.endswith(".local") or h.endswith(".internal"):
+                return f"blocked private/local hostname ({h})"
+
+            try:
+                ip_obj = ipaddress.ip_address(h)
+            except ValueError:
+                ip_obj = None
+
+            if ip_obj is not None:
+                if _is_private_or_internal_ip(ip_obj):
+                    return f"blocked private/internal IP ({ip_obj})"
+                continue
+
+            # Domain name: resolve and verify no target IP is a blocked private IP (prevents nip.io / DNS rebinding)
+            for resolved_str in self._resolve_ips_cached(h):
+                if _match_host_rules(resolved_str, port, self.blocked_exact, self.blocked_wildcards, self.blocked_nets):
+                    return f"domain {h} resolved to blocked IP ({resolved_str})"
+                if _match_host_rules(resolved_str, port, self.allow_private_exact, self.allow_private_wildcards, self.allow_private_nets):
+                    continue
+                try:
+                    rip = ipaddress.ip_address(resolved_str)
+                except ValueError:
+                    continue
+                if _is_private_or_internal_ip(rip):
+                    return f"domain {h} resolved to blocked private/internal IP ({rip})"
+
+        return None
+
+    def _block_flow(self, flow: Any, *, host_display: str, method: str, path: str, location: str, reason: str) -> None:
+        if http is not None:
+            body = f"403 Forbidden - Blocked by dsh-sandbox proxy policy: {reason}\n".encode("utf-8")
+            flow.response = http.Response.make(
+                403,
+                body,
+                {"Content-Type": "text/plain; charset=utf-8", "X-DSH-Sandbox-Blocked": "1"},
+            )
+        task_id = str(flow.metadata.get("dsh_task_id") or "sandbox")
+        self._write_audit(
+            level="ALERT",
+            event="BLOCKED",
+            task_id=task_id,
+            host=host_display,
+            method=method,
+            path=path,
+            location=location,
+            detail=f"[BLOCKED] {reason}",
+        )
+        _log_warn(f"[BLOCKED] {method} {host_display}{path} ({location}): {reason}")
+
+    def http_connect(self, flow: Any) -> None:
+        req = flow.request
+        host = _normalize_host(getattr(req, "host", "") or "")
+        port = getattr(req, "port", None)
+        host_display = f"{host}:{port}" if port not in (None, 80, 443) else host
+        reason = self.check_blocked(host, port)
+        if reason:
+            self._block_flow(
+                flow,
+                host_display=host_display,
+                method="CONNECT",
+                path="",
+                location="connect",
+                reason=reason,
+            )
+
     def request(self, flow: Any) -> None:
         req = flow.request
-        host = (getattr(req, "pretty_host", "") or getattr(req, "host", "") or "").strip().lower().rstrip(".")
+        host = _normalize_host(getattr(req, "pretty_host", "") or getattr(req, "host", "") or "")
+        raw_host = _normalize_host(getattr(req, "host", "") or "")
+        hdr_host_raw = (req.headers.get("Host") or "").strip()
+        hdr_host = hdr_host_raw
+        if hdr_host.startswith("["):
+            hdr_host = hdr_host.split("]", 1)[0] + "]"
+        elif ":" in hdr_host:
+            hdr_host = hdr_host.split(":", 1)[0]
         port = getattr(req, "port", None)
         method = getattr(req, "method", "")
         raw_path = getattr(req, "path", "")
         clean_path = raw_path.split("?", 1)[0]
+        host_display = f"{host}:{port}" if port not in (None, 80, 443) else host
+
+        block_reason = self.check_blocked(host, port, extra_hosts=(raw_host, hdr_host))
+        if block_reason:
+            self._block_flow(
+                flow,
+                host_display=host_display,
+                method=method,
+                path=clean_path,
+                location="request",
+                reason=block_reason,
+            )
+            return
 
         allowed = self.is_host_allowed(host, port)
-        host_display = f"{host}:{port}" if port not in (None, 80, 443) else host
         detected_task_id: str | None = None
 
         # 1. Inspect & process Headers

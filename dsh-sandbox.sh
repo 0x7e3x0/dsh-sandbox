@@ -103,6 +103,11 @@ MITM_WEB_HOST="${DSH_MITM_WEB_HOST:-${DSH_WEB_HOST}}"
 # Mandatory Docker bridge host-INPUT firewall enforcement (fail-closed by default)
 DSH_ENFORCE_IPTABLES="${DSH_ENFORCE_IPTABLES:-1}"
 
+# mitmproxy egress blacklist: block all private/internal IPs except DSH_ALLOW_PRIVATE_HOSTS
+DSH_BLOCK_PRIVATE_IPS="${DSH_BLOCK_PRIVATE_IPS:-1}"
+DSH_ALLOW_PRIVATE_HOSTS="${DSH_ALLOW_PRIVATE_HOSTS:-192.168.123.223,192.168.123.201}"
+DSH_BLOCKED_HOSTS="${DSH_BLOCKED_HOSTS:-}"
+
 # Persist per-task home/storages/sessions under runs/<task_id>/ (destroyed on delete)
 DSH_PERSIST_TASK_SESSIONS="${DSH_PERSIST_TASK_SESSIONS:-1}"
 
@@ -200,8 +205,14 @@ DSH_MEM_MAX="1536M"
 DSH_CPU_QUOTA="150%"
 DSH_TASKS_MAX="256"
 
-# --- 6. Docker 内网桥宿主机 INPUT 防火墙 (Fail-Closed) ---
+# --- 6. Docker 内网桥宿主机 INPUT 防火墙与代理出口黑名单 (Fail-Closed) ---
 DSH_ENFORCE_IPTABLES="1"
+# 禁止 mitmproxy 访问所有内网/环回/私有地址（含 DNS 解析到内网 IP 的域名）
+DSH_BLOCK_PRIVATE_IPS="1"
+# 允许代理放行的内网例外 IP/域名（逗号分隔，支持 IP / CIDR / host:port）
+DSH_ALLOW_PRIVATE_HOSTS="192.168.123.223,192.168.123.201"
+# 额外禁止访问的黑名单（逗号分隔，支持域名、*.通配、IP、CIDR）
+DSH_BLOCKED_HOSTS=""
 EOF
   chmod 600 "$SANDBOX_ENV_FILE" 2>/dev/null || true
 }
@@ -676,6 +687,9 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
     PYTHONUNBUFFERED=1 \
     DSH_MITM_SECRETS_FD=3 \
     DSH_MITM_AUDIT_LOG="$AUDIT_LOG_FILE" \
+    DSH_BLOCK_PRIVATE_IPS="$DSH_BLOCK_PRIVATE_IPS" \
+    DSH_ALLOW_PRIVATE_HOSTS="$DSH_ALLOW_PRIVATE_HOSTS" \
+    DSH_BLOCKED_HOSTS="$DSH_BLOCKED_HOSTS" \
       nohup "$mitm_bin" \
         --listen-host "$MITM_HOST" \
         --listen-port "$MITM_PORT" \
