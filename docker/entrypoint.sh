@@ -6,6 +6,9 @@ WEB_PROF="${DSH_DIR}/profiles/web"
 BASE_CFG="/etc/dsh-sandbox/base-config"
 
 mkdir -p "${WEB_PROF}" "${DSH_DIR}/sessions" "${DSH_DIR}/integrations" "${HOME}/.pki/nssdb"
+if [[ ! -e "${HOME}/workspace" ]]; then
+  ln -s /workspace "${HOME}/workspace" 2>/dev/null || true
+fi
 
 # Initialize writable web profile backed by read-only baked-in /opt/dsh/profile-web/node_modules
 if [[ ! -f "${WEB_PROF}/package.json" ]]; then

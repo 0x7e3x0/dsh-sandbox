@@ -1016,9 +1016,10 @@ run_docker_sandbox() {
   unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
   local cname="dsh-sandbox-${unit_safe}"
   local task_sessions_dir="${RUNS_DIR}/${task_id}/sessions"
+  local task_home_dir="${RUNS_DIR}/${task_id}/home"
   mkdir -p "$workspace_dir" "$INTEGRATIONS_DIR"
   if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
-    mkdir -p "$task_sessions_dir"
+    mkdir -p "$task_sessions_dir" "$task_home_dir" "${task_home_dir}/.dsh/sessions" "${task_home_dir}/.dsh/integrations"
   fi
 
   # Ephemeral config dir holding ONLY sanitized cordis.patch.yml (with task_id placeholder) & optional skills
@@ -1090,6 +1091,15 @@ run_docker_sandbox() {
     -v "${CA_BUNDLE_FILE}:${ca_in_sandbox}:ro"
     -v "${EPHEMERAL_DSH}:/etc/dsh-sandbox/base-config:ro"
     -v "${workspace_dir}:/workspace:rw"
+  )
+
+  if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
+    docker_args+=(
+      -v "${task_home_dir}:/home/node:rw"
+      -v "${task_sessions_dir}:/home/node/.dsh/sessions:rw"
+    )
+  fi
+  docker_args+=(
     -v "${INTEGRATIONS_DIR}:/home/node/.dsh/integrations:rw"
     -e "DSH_IN_SANDBOX=1"
     -e "DSH_SANDBOX_TASK_ID=${task_id}"
@@ -1112,9 +1122,6 @@ run_docker_sandbox() {
 
   if [[ -r "${MITM_CONFDIR}/mitmproxy-ca-cert.pem" ]]; then
     docker_args+=(-v "${MITM_CONFDIR}/mitmproxy-ca-cert.pem:/etc/dsh-sandbox/mitm-ca.pem:ro")
-  fi
-  if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
-    docker_args+=(-v "${task_sessions_dir}:/home/node/.dsh/sessions:rw")
   fi
 
   # Inject placeholder API keys (same whitelist/exclusion logic as bwrap mode)
