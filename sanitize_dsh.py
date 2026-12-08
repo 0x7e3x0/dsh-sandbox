@@ -67,8 +67,8 @@ DEFAULT_SKIP_DIRS = {
     "integrations",
 }
 
-# Heavy immutable runtime directories: kept as empty stubs in base.dsh and
-# overlaid strictly read-only (--ro-bind) by dsh-sandbox.sh inside bwrap.
+# Heavy immutable runtime directories: kept as empty stubs in base.dsh
+# (the Docker sandbox image ships its own self-contained runtime and plugins).
 DEFAULT_RO_OVERLAY_DIR_NAMES = {
     "node_modules",
     "electron",

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# dsh-sandbox.sh - Bubblewrap + mitmproxy security testing sandbox controller for dsh
+# dsh-sandbox.sh - Docker + mitmproxy security testing sandbox controller for dsh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 SANITIZE_PY="${SCRIPT_DIR}/sanitize_dsh.py"
 INJECT_PY="${SCRIPT_DIR}/inject_key.py"
 
-# Avoid getcwd warnings if caller's CWD was deleted or is unreadable by dshbox
+# Avoid getcwd warnings if caller's CWD was deleted
 cd /tmp 2>/dev/null || true
 
 # Ensure ~/.local/bin is in PATH (for dsh, pipx/mitmdump, node symlinks)
@@ -55,7 +55,19 @@ STATE_DIR="${SANDBOX_ROOT}/state"
 LOGS_DIR="${SANDBOX_ROOT}/logs"
 CERTS_DIR="${SANDBOX_ROOT}/certs"
 
-MITM_HOST="${DSH_MITM_HOST:-127.0.0.1}"
+# Isolated Docker network & image settings
+DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE:-dsh-sandbox:latest}"
+DSH_DOCKER_NET="${DSH_DOCKER_NET:-dsh-sandbox-internal}"
+DSH_DOCKER_BRIDGE="${DSH_DOCKER_BRIDGE:-br-dshbox}"
+DSH_DOCKER_SUBNET="${DSH_DOCKER_SUBNET:-172.30.200.0/24}"
+DSH_DOCKER_GATEWAY="${DSH_DOCKER_GATEWAY:-172.30.200.1}"
+DSH_DOCKER_SHM_SIZE="${DSH_DOCKER_SHM_SIZE:-512m}"
+TCP_FORWARDER_PY="${SCRIPT_DIR}/docker/tcp_forwarder.py"
+
+MITM_HOST="${DSH_MITM_HOST:-${DSH_DOCKER_GATEWAY}}"
+if [[ "$MITM_HOST" == "127.0.0.1" ]]; then
+  MITM_HOST="$DSH_DOCKER_GATEWAY"
+fi
 MITM_PORT="${DSH_MITM_PORT:-18080}"
 MITM_WEB="${DSH_MITM_WEB:-0}"
 MITM_WEB_PORT="${DSH_MITM_WEB_PORT:-18081}"
@@ -69,24 +81,10 @@ AUDIT_LOG_FILE="${LOGS_DIR}/mitm-audit.jsonl"
 MITM_LOG_FILE="${LOGS_DIR}/mitmdump.log"
 CA_BUNDLE_FILE="${CERTS_DIR}/ca-bundle.pem"
 
-# Sandbox runtime backend: docker (strongest: isolated RootFS + internal NetNS) | bwrap (legacy)
-DSH_RUNTIME="${DSH_RUNTIME:-docker}"
-DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE:-dsh-sandbox:latest}"
-DSH_DOCKER_NET="${DSH_DOCKER_NET:-dsh-sandbox-internal}"
-DSH_DOCKER_BRIDGE="${DSH_DOCKER_BRIDGE:-br-dshbox}"
-DSH_DOCKER_SUBNET="${DSH_DOCKER_SUBNET:-172.30.200.0/24}"
-DSH_DOCKER_GATEWAY="${DSH_DOCKER_GATEWAY:-172.30.200.1}"
-DSH_DOCKER_SHM_SIZE="${DSH_DOCKER_SHM_SIZE:-512m}"
-TCP_FORWARDER_PY="${SCRIPT_DIR}/docker/tcp_forwarder.py"
-
-if [[ "$DSH_RUNTIME" == "docker" && "$MITM_HOST" == "127.0.0.1" ]]; then
-  MITM_HOST="$DSH_DOCKER_GATEWAY"
-fi
-
-# 4C8G default per-sandbox resource limits
+# 4C8G default per-sandbox Docker cgroup limits
 DSH_MEM_MAX="${DSH_MEM_MAX:-1536M}"
 DSH_CPU_QUOTA="${DSH_CPU_QUOTA:-150%}"
-DSH_TASKS_MAX="${DSH_TASKS_MAX:-128}"
+DSH_TASKS_MAX="${DSH_TASKS_MAX:-256}"
 
 # Fixed sandbox port range (pinned per task_id in runs/<task_id>/port)
 if [[ -z "${DSH_WEB_HOST:-}" ]]; then
@@ -102,12 +100,10 @@ DSH_PORT_START="${DSH_PORT_START:-19100}"
 DSH_PORT_END="${DSH_PORT_END:-19199}"
 MITM_WEB_HOST="${DSH_MITM_WEB_HOST:-${DSH_WEB_HOST}}"
 
-# Mandatory iptables proxy enforcement (fail-closed by default)
+# Mandatory Docker bridge host-INPUT firewall enforcement (fail-closed by default)
 DSH_ENFORCE_IPTABLES="${DSH_ENFORCE_IPTABLES:-1}"
-DSH_SANDBOX_USER="${DSH_SANDBOX_USER:-dshbox}"
-DSH_IPTABLES_CHAIN="DSH_SANDBOX_OUT"
 
-# Persist per-task sessions under runs/<task_id>/sessions (destroyed on delete)
+# Persist per-task home/storages/sessions under runs/<task_id>/ (destroyed on delete)
 DSH_PERSIST_TASK_SESSIONS="${DSH_PERSIST_TASK_SESSIONS:-1}"
 
 # Common model API key env var names to populate with placeholders inside sandbox
@@ -170,11 +166,17 @@ DSH_WEB_HOST="${DSH_WEB_HOST}"
 DSH_PORT_START="19100"
 DSH_PORT_END="19199"
 
-# --- 3. mitmproxy 正向代理、上游串联 (Caido) 与白名单 ---
-DSH_MITM_HOST="127.0.0.1"
+# --- 3. Docker 隔离网络、mitmproxy 正向代理与上游串联 (Caido) ---
+DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE}"
+DSH_DOCKER_NET="${DSH_DOCKER_NET}"
+DSH_DOCKER_BRIDGE="${DSH_DOCKER_BRIDGE}"
+DSH_DOCKER_SUBNET="${DSH_DOCKER_SUBNET}"
+DSH_DOCKER_GATEWAY="${DSH_DOCKER_GATEWAY}"
+DSH_DOCKER_SHM_SIZE="${DSH_DOCKER_SHM_SIZE}"
+DSH_MITM_HOST="${DSH_DOCKER_GATEWAY}"
 DSH_MITM_PORT="18080"
 # 串联上游抓包工具（如 Caido: http://127.0.0.1:18082；留空则直连目标）
-DSH_MITM_UPSTREAM="http://127.0.0.1:18082"
+DSH_MITM_UPSTREAM=""
 # 串联本机自签 CA 的抓包工具（如 Caido/Burp）时跳过上游证书校验 (1=跳过, 0=严格校验)
 DSH_MITM_UPSTREAM_INSECURE="1"
 # 启用 mitmweb 官方抓包面板 (使用 Caido 时可设为 0 节省内存)
@@ -186,33 +188,27 @@ DSH_MITM_WEB_PORT="18081"
 # 额外放行的模型域名（逗号分隔，支持 host:port 与 *.example.com）
 DSH_EXTRA_ALLOWED_HOSTS=""
 
-# --- 4. 目录与同步配置 ---
+# --- 4. 目录与持久化配置 ---
 DSH_SOURCE_DIR="${HOME}/.dsh"
-# 同一个沙箱任务重启/续测时是否保留该任务独立会话 (1=保留至 delete 时清理, 0=每次退出清空)
+# 同一个沙箱任务重启/续测时是否保留独立 home/工作区列表/会话 (1=保留至 delete 时清理, 0=每次退出清空)
 DSH_PERSIST_TASK_SESSIONS="1"
 # 同步时额外跳过的目录名（逗号分隔）
 DSH_EXTRA_SKIP_DIRS=""
-# 可选：手动指定 dsh 可执行文件路径（留空自动优先 ~/workplace/dsh）
-# DSH_BIN="${HOME}/workplace/dsh/node_modules/.bin/dsh"
 
-# --- 5. 4C8G 单沙箱资源限额 (systemd-run) ---
+# --- 5. 单沙箱 Docker cgroup 资源限额 ---
 DSH_MEM_MAX="1536M"
 DSH_CPU_QUOTA="150%"
-DSH_TASKS_MAX="128"
+DSH_TASKS_MAX="256"
 
-# --- 6. iptables 强制代理防火墙 (Fail-Closed) ---
+# --- 6. Docker 内网桥宿主机 INPUT 防火墙 (Fail-Closed) ---
 DSH_ENFORCE_IPTABLES="1"
-DSH_SANDBOX_USER="dshbox"
 EOF
   chmod 600 "$SANDBOX_ENV_FILE" 2>/dev/null || true
 }
 
 ensure_dirs() {
   mkdir -p "$SANDBOX_ROOT" "$INTEGRATIONS_DIR" "$RUNS_DIR" "$STATE_DIR" "$LOGS_DIR" "$CERTS_DIR"
-  chmod 700 "$STATE_DIR" "$LOGS_DIR" 2>/dev/null || true
-  if [[ "$DSH_ENFORCE_IPTABLES" != "1" ]] || ! id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
-    chmod 700 "$SANDBOX_ROOT" "$CERTS_DIR" 2>/dev/null || true
-  fi
+  chmod 700 "$SANDBOX_ROOT" "$STATE_DIR" "$LOGS_DIR" "$CERTS_DIR" 2>/dev/null || true
   ensure_sandbox_env_file
 }
 
@@ -256,82 +252,44 @@ is_mitm_running() {
 }
 
 is_firewall_enforced() {
-  if [[ "$DSH_RUNTIME" == "docker" ]]; then
-    sudo -n /usr/sbin/iptables -C INPUT -i "$DSH_DOCKER_BRIDGE" -j DSH_DOCKER_IN >/dev/null 2>&1
-    return $?
-  fi
-  id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1 || return 1
-  sudo -n /usr/sbin/iptables -C OUTPUT -m owner --uid-owner "$DSH_SANDBOX_USER" -j "$DSH_IPTABLES_CHAIN" >/dev/null 2>&1
+  sudo -n /usr/sbin/iptables -C INPUT -i "$DSH_DOCKER_BRIDGE" -j DSH_DOCKER_IN >/dev/null 2>&1
 }
 
 cmd_setup_firewall() {
   ensure_dirs
   require_cmd sudo
-  require_cmd setfacl
 
   local caller_user="${USER:-$(id -un)}"
   local fw_script="/usr/local/sbin/dsh-sandbox-firewall"
-  local eph_script="/usr/local/sbin/dsh-sandbox-ephemeral"
   local fw_service="/etc/systemd/system/dsh-sandbox-firewall.service"
   local sudoers_file="/etc/sudoers.d/dsh-sandbox"
 
-  log_info "Configuring mandatory iptables proxy hardening for sandbox user '${DSH_SANDBOX_USER}' (proxy ${MITM_HOST}:${MITM_PORT})..."
+  log_info "Configuring reboot-persistent Docker bridge firewall (${DSH_DOCKER_BRIDGE} -> ONLY ${MITM_HOST}:${MITM_PORT})..."
 
-  # 1. Create dedicated low-privilege sandbox user if missing (locked password, /bin/bash for internal PTY)
-  if ! id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
-    sudo useradd --system --no-create-home --shell /bin/bash "$DSH_SANDBOX_USER"
-    log_info "Created dedicated sandbox user: ${DSH_SANDBOX_USER}"
-  else
-    sudo usermod -s /bin/bash "$DSH_SANDBOX_USER" 2>/dev/null || true
-    log_info "Dedicated sandbox user '${DSH_SANDBOX_USER}' already exists (shell=/bin/bash)."
-  fi
-
-  # 2. Install idempotent IPv4 + IPv6 firewall helper script
+  # 1. Install idempotent IPv4 firewall helper script (blocks ALL container -> host except mitmproxy port)
   sudo tee "$fw_script" >/dev/null <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-SANDBOX_USER="${DSH_SANDBOX_USER}"
-MITM_HOST="${MITM_HOST}"
+BRIDGE="${DSH_DOCKER_BRIDGE}"
 MITM_PORT="${MITM_PORT}"
-CHAIN="${DSH_IPTABLES_CHAIN}"
-
-# IPv4: force ALL outbound traffic from SANDBOX_USER through MITM_HOST:MITM_PORT
-/usr/sbin/iptables -N "\$CHAIN" 2>/dev/null || /usr/sbin/iptables -F "\$CHAIN"
-/usr/sbin/iptables -C OUTPUT -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN" 2>/dev/null \
-  || /usr/sbin/iptables -I OUTPUT 1 -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN"
-/usr/sbin/iptables -A "\$CHAIN" -d "\${MITM_HOST}/32" -p tcp --dport "\$MITM_PORT" -j ACCEPT
-# Block host normal dsh ego-browser bridge (53820), allow sandbox internal Chromium CDP ephemeral ports (32768-60999)
-/usr/sbin/iptables -A "\$CHAIN" -d 127.0.0.1/32 -p tcp --dport 53820 -j REJECT --reject-with icmp-port-unreachable
-/usr/sbin/iptables -A "\$CHAIN" -d 127.0.0.1/32 -p tcp --dport 32768:60999 -j ACCEPT
-/usr/sbin/iptables -A "\$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-/usr/sbin/iptables -A "\$CHAIN" -j REJECT --reject-with icmp-port-unreachable
-
-# IPv6: block all direct outbound traffic from SANDBOX_USER (no proxy bypass over IPv6)
-if [[ -x /usr/sbin/ip6tables ]]; then
-  /usr/sbin/ip6tables -N "\$CHAIN" 2>/dev/null || /usr/sbin/ip6tables -F "\$CHAIN"
-  /usr/sbin/ip6tables -C OUTPUT -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN" 2>/dev/null \
-    || /usr/sbin/ip6tables -I OUTPUT 1 -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN"
-  /usr/sbin/ip6tables -A "\$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-  /usr/sbin/ip6tables -A "\$CHAIN" -j REJECT --reject-with icmp6-port-unreachable
-fi
 
 # Docker internal bridge (${DSH_DOCKER_BRIDGE}): container -> host ONLY allowed to MITM_PORT
 /usr/sbin/iptables -N DSH_DOCKER_IN 2>/dev/null || /usr/sbin/iptables -F DSH_DOCKER_IN
-/usr/sbin/iptables -C INPUT -i "${DSH_DOCKER_BRIDGE}" -j DSH_DOCKER_IN 2>/dev/null \
-  || /usr/sbin/iptables -I INPUT 1 -i "${DSH_DOCKER_BRIDGE}" -j DSH_DOCKER_IN
+/usr/sbin/iptables -C INPUT -i "\$BRIDGE" -j DSH_DOCKER_IN 2>/dev/null \
+  || /usr/sbin/iptables -I INPUT 1 -i "\$BRIDGE" -j DSH_DOCKER_IN
 /usr/sbin/iptables -A DSH_DOCKER_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 /usr/sbin/iptables -A DSH_DOCKER_IN -p tcp --dport "\$MITM_PORT" -j ACCEPT
 /usr/sbin/iptables -A DSH_DOCKER_IN -j DROP
 EOF
   sudo chmod 755 "$fw_script"
   sudo "$fw_script"
-  log_info "Applied IPv4 + IPv6 iptables rules (chain ${DSH_IPTABLES_CHAIN})."
+  log_info "Applied iptables chain DSH_DOCKER_IN on ${DSH_DOCKER_BRIDGE}."
 
-  # 3. Persist firewall across reboots via systemd oneshot service
+  # 2. Persist firewall across reboots via systemd oneshot service
   sudo tee "$fw_service" >/dev/null <<EOF
 [Unit]
-Description=dsh-sandbox mandatory iptables proxy enforcement (${DSH_SANDBOX_USER})
-After=network.target
+Description=dsh-sandbox Docker bridge firewall (${DSH_DOCKER_BRIDGE} -> mitmproxy only)
+After=network.target docker.service
 
 [Service]
 Type=oneshot
@@ -345,104 +303,19 @@ EOF
   sudo systemctl enable --now dsh-sandbox-firewall.service >/dev/null
   log_info "Enabled reboot-persistent systemd service: dsh-sandbox-firewall.service"
 
-  # 4. Install tightly-scoped ephemeral chown/destroy helper so dshbox owns its entire
-  #    ephemeral .dsh copy with pure original modes (prevents EPERM/mode-660 on any plugin)
-  sudo tee "$eph_script" >/dev/null <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-action="\${1:-}"
-target="\${2:-}"
-if [[ ! "\$target" =~ ^/tmp/dsh-ephemeral-[A-Za-z0-9._-]+$ ]]; then
-  echo "Refusing unsafe ephemeral path: \$target" >&2
-  exit 2
-fi
-if [[ -L "\$target" ]]; then
-  echo "Refusing symlink: \$target" >&2
-  exit 2
-fi
-case "\$action" in
-  chown)
-    [[ -d "\$target" ]] || exit 2
-    chown -R "${DSH_SANDBOX_USER}:${DSH_SANDBOX_USER}" "\$target"
-    setfacl -R -b "\$target" 2>/dev/null || true
-    ;;
-  destroy)
-    [[ -e "\$target" ]] && rm -rf -- "\$target"
-    ;;
-  *)
-    echo "Usage: \$0 <chown|destroy> /tmp/dsh-ephemeral-..." >&2
-    exit 2
-    ;;
-esac
-EOF
-  sudo chmod 755 "$eph_script"
-
-  # 5. Scoped sudoers rule: allow caller to run ONLY bwrap as dshbox, check firewall, and chown/destroy ephemeral dirs
+  # 3. Minimal scoped sudoers rule (read-only firewall check only)
   local tmp_sudoers
   tmp_sudoers="$(mktemp)"
   cat > "$tmp_sudoers" <<EOF
 # Managed by dsh-sandbox setup-firewall
-${caller_user} ALL=(${DSH_SANDBOX_USER}) NOPASSWD: /usr/bin/bwrap
-${caller_user} ALL=(root) NOPASSWD: /usr/sbin/iptables -C OUTPUT -m owner --uid-owner ${DSH_SANDBOX_USER} -j ${DSH_IPTABLES_CHAIN}
 ${caller_user} ALL=(root) NOPASSWD: /usr/sbin/iptables -C INPUT -i ${DSH_DOCKER_BRIDGE} -j DSH_DOCKER_IN
-${caller_user} ALL=(root) NOPASSWD: ${eph_script} chown /tmp/dsh-ephemeral-*
-${caller_user} ALL=(root) NOPASSWD: ${eph_script} destroy /tmp/dsh-ephemeral-*
 EOF
   sudo install -m 440 -o root -g root "$tmp_sudoers" "$sudoers_file"
   rm -f "$tmp_sudoers"
   sudo visudo -cf "$sudoers_file" >/dev/null
   log_info "Installed scoped sudoers rule at ${sudoers_file}."
 
-  # 6. Grant minimal traverse/read-only ACLs so dshbox can run dsh WITHOUT exposing ~/.ssh or ~/.dsh secrets
-  setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$HOME"
-  setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$SANDBOX_ROOT"
-  setfacl -m "u:${DSH_SANDBOX_USER}:rx" "$CERTS_DIR" "$RUNS_DIR"
-  [[ -r "$CA_BUNDLE_FILE" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:r" "$CA_BUNDLE_FILE"
-
-  # Read-only runtime binaries/libs under ~/.local
-  if [[ -d "${HOME}/.local" ]]; then
-    setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/.local"
-    [[ -d "${HOME}/.local/bin" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/bin"
-    [[ -d "${HOME}/.local/lib" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/.local/lib"
-    [[ -d "${HOME}/.local/lib/node_modules" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/lib/node_modules"
-    # Never expose host ego-lite-linux browser profile to dshbox
-    if [[ -d "${HOME}/.local/share/ego-lite-linux" ]]; then
-      setfacl -R -x "u:${DSH_SANDBOX_USER}" "${HOME}/.local/share/ego-lite-linux" 2>/dev/null || true
-    fi
-  fi
-
-  # Read-only access to patched dsh installation in ~/workplace/dsh (if present)
-  if [[ -d "${HOME}/workplace/dsh" ]]; then
-    setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/workplace"
-    setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/workplace/dsh"
-  fi
-
-  # Auto-detected node runtime prefix (e.g. ~/.hermes/node) — traverse parent only, read-only on node dir
-  if command -v node >/dev/null 2>&1; then
-    local node_real node_bin node_prefix node_parent
-    node_real="$(readlink -f "$(command -v node)" 2>/dev/null || true)"
-    node_bin="$(dirname "$node_real")"
-    node_prefix="$(dirname "$node_bin")"
-    if [[ "$node_prefix" == "${HOME}/"* && "$node_prefix" != "${HOME}/.local" ]]; then
-      node_parent="$(dirname "$node_prefix")"
-      while [[ "$node_parent" != "$HOME" && "$node_parent" != "/" ]]; do
-        setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$node_parent" 2>/dev/null || true
-        node_parent="$(dirname "$node_parent")"
-      done
-      setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "$node_prefix" 2>/dev/null || true
-    fi
-  fi
-
-  # Traverse-only on ~/.dsh path to heavy immutable read-only overlays (NEVER grants read on ~/.dsh/.credentials.yaml)
-  if [[ -d "$DSH_SOURCE_DIR" ]]; then
-    setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$DSH_SOURCE_DIR"
-    [[ -d "${DSH_SOURCE_DIR}/profiles" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${DSH_SOURCE_DIR}/profiles"
-    [[ -d "${DSH_SOURCE_DIR}/profiles/web" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${DSH_SOURCE_DIR}/profiles/web"
-    [[ -d "${DSH_SOURCE_DIR}/profiles/web/node_modules" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${DSH_SOURCE_DIR}/profiles/web/node_modules"
-    [[ -d "${DSH_SOURCE_DIR}/electron" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${DSH_SOURCE_DIR}/electron"
-  fi
-
-  log_info "Firewall hardening complete! Sandbox user '${DSH_SANDBOX_USER}' can ONLY connect outbound to ${MITM_HOST}:${MITM_PORT}."
+  log_info "Firewall hardening complete! Containers on ${DSH_DOCKER_BRIDGE} can ONLY reach ${MITM_HOST}:${MITM_PORT}."
 }
 
 build_ca_bundle() {
@@ -714,10 +587,7 @@ cmd_sync() {
   ensure_dirs
   require_cmd python3
   require_cmd mitmdump
-
-  if [[ "$DSH_RUNTIME" == "docker" ]]; then
-    ensure_docker_network
-  fi
+  ensure_docker_network
 
   log_info "Read-only syncing ${DSH_SOURCE_DIR} -> ${BASE_DSH_DIR} (source will NEVER be modified)..."
   local secrets_json
@@ -872,13 +742,6 @@ PYEOF
   fi
 
   build_ca_bundle
-
-  # Refresh read-only ACL on ~/workplace/dsh so dshbox can read newly patched/upgraded files
-  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]] && id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
-    if [[ -d "${HOME}/workplace/dsh" ]]; then
-      setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/workplace/dsh" 2>/dev/null || true
-    fi
-  fi
 
   local mitm_pid
   mitm_pid="$(cat "$MITM_PID_FILE")"
@@ -1124,7 +987,7 @@ run_docker_sandbox() {
     docker_args+=(-v "${MITM_CONFDIR}/mitmproxy-ca-cert.pem:/etc/dsh-sandbox/mitm-ca.pem:ro")
   fi
 
-  # Inject placeholder API keys (same whitelist/exclusion logic as bwrap mode)
+  # Inject placeholder API keys
   local -A api_key_var_set=()
   local v
   for v in "${DEFAULT_API_KEY_VARS[@]}"; do
@@ -1207,11 +1070,7 @@ except (KeyboardInterrupt, BrokenPipeError):
 
 cmd_start() {
   ensure_dirs
-  if [[ "$DSH_RUNTIME" == "docker" ]]; then
-    require_cmd docker
-  else
-    require_cmd bwrap
-  fi
+  require_cmd docker
   require_cmd python3
 
   local task_id=""
@@ -1277,14 +1136,7 @@ cmd_start() {
     cmd_sync || return 1
   fi
   if [[ ! -r "$CA_BUNDLE_FILE" ]]; then
-    build_ca_bundle
-
-  # Refresh read-only ACL on ~/workplace/dsh so dshbox can read newly patched/upgraded files
-  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]] && id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
-    if [[ -d "${HOME}/workplace/dsh" ]]; then
-      setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/workplace/dsh" 2>/dev/null || true
-    fi
-  fi || return 1
+    build_ca_bundle || return 1
   fi
 
   local workspace_dir="${RUNS_DIR}/${task_id}/workspace"
@@ -1299,32 +1151,15 @@ cmd_start() {
     fi
   fi
 
-  # Fail-closed check for mandatory proxy enforcement
-  local -a bwrap_exec=(/usr/bin/bwrap)
-  local sandbox_user="${USER:-$(id -un)}"
-  if [[ "$DSH_RUNTIME" == "docker" ]]; then
-    require_cmd docker
-    if ! docker image inspect "$DSH_DOCKER_IMAGE" >/dev/null 2>&1; then
-      log_err "Docker image '${DSH_DOCKER_IMAGE}' not found. Run 'dsh-sandbox build' first."
-      return 1
-    fi
-    if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]] && ! is_firewall_enforced; then
-      log_err "Mandatory Docker bridge firewall (DSH_DOCKER_IN on ${DSH_DOCKER_BRIDGE}) is NOT active."
-      log_err "Run 'dsh-sandbox setup-firewall' once to enable kernel-enforced proxy isolation."
-      return 1
-    fi
-  elif [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
-    if ! is_firewall_enforced; then
-      log_err "Mandatory iptables firewall (DSH_ENFORCE_IPTABLES=1) is NOT active for '${DSH_SANDBOX_USER}'."
-      log_err "Run 'dsh-sandbox setup-firewall' once to enable kernel-enforced proxy isolation (or set DSH_ENFORCE_IPTABLES=0 to bypass)."
-      return 1
-    fi
-    if ! sudo -n -u "$DSH_SANDBOX_USER" /usr/bin/bwrap --version >/dev/null 2>&1; then
-      log_err "Cannot execute /usr/bin/bwrap as '${DSH_SANDBOX_USER}' via sudo -n. Run 'dsh-sandbox setup-firewall' to repair sudoers."
-      return 1
-    fi
-    bwrap_exec=(sudo -n -u "$DSH_SANDBOX_USER" /usr/bin/bwrap)
-    sandbox_user="$DSH_SANDBOX_USER"
+  # Fail-closed check for Docker image & bridge firewall
+  if ! docker image inspect "$DSH_DOCKER_IMAGE" >/dev/null 2>&1; then
+    log_err "Docker image '${DSH_DOCKER_IMAGE}' not found. Run 'dsh-sandbox build' first."
+    return 1
+  fi
+  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]] && ! is_firewall_enforced; then
+    log_err "Mandatory Docker bridge firewall (DSH_DOCKER_IN on ${DSH_DOCKER_BRIDGE}) is NOT active."
+    log_err "Run 'dsh-sandbox setup-firewall' once to enable kernel-enforced proxy isolation."
+    return 1
   fi
 
   # Pin or reuse fixed port from [DSH_PORT_START..DSH_PORT_END] (default 19100-19199)
@@ -1350,13 +1185,9 @@ cmd_start() {
         --unit="dsh-sandbox-${unit_safe}" \
         --collect \
         --description="dsh-sandbox background daemon (${task_id}, port ${task_port})" \
-        -p "MemoryMax=${DSH_MEM_MAX}" \
-        -p "CPUQuota=${DSH_CPU_QUOTA}" \
-        -p "TasksMax=${DSH_TASKS_MAX}" \
         -p "StandardOutput=append:${log_file}" \
         -p "StandardError=append:${log_file}" \
         -p "KillMode=control-group" \
-        -E "DSH_RUNTIME=${DSH_RUNTIME}" \
         -E "DSH_WEB_HOST=${DSH_WEB_HOST}" \
         -E "DSH_ENFORCE_IPTABLES=${DSH_ENFORCE_IPTABLES}" \
         -E "DSH_MITM_PORT=${MITM_PORT}" \
@@ -1366,7 +1197,7 @@ cmd_start() {
         </dev/null >> "$log_file" 2>&1 &
     fi
 
-    log_info "Starting sandbox '${task_id}' (${DSH_RUNTIME}) in background (port ${task_port}, persistent across menu/SSH exit)..."
+    log_info "Starting Docker sandbox '${task_id}' in background (port ${task_port}, persistent across menu/SSH exit)..."
     local i ready=0
     for ((i = 0; i < 40; i++)); do
       if [[ -s "$auth_file" ]]; then
@@ -1379,15 +1210,11 @@ cmd_start() {
     if [[ "$ready" -eq 1 ]]; then
       printf '\n'
       printf '====================================================\n'
-      printf '  Sandbox "%s" 已在后台常驻启动! (%s)\n' "$task_id" "$DSH_RUNTIME"
+      printf '  Sandbox "%s" 已在后台常驻启动! (Docker)\n' "$task_id"
       printf '====================================================\n'
       printf '  认证访问:  %s\n' "$(cat "$auth_file")"
       printf '  工作空间:  %s -> /workspace\n' "$workspace_dir"
-      if [[ "$DSH_RUNTIME" == "docker" ]]; then
-        printf '  隔离模式:  Docker --internal (%s, icc=false) -> %s:%s\n' "$DSH_DOCKER_BRIDGE" "$MITM_HOST" "$MITM_PORT"
-      else
-        printf '  防火墙:    iptables ENFORCED (%s -> %s:%s)\n' "$DSH_SANDBOX_USER" "$MITM_HOST" "$MITM_PORT"
-      fi
+      printf '  隔离模式:  Docker --internal (%s, icc=false) -> %s:%s\n' "$DSH_DOCKER_BRIDGE" "$MITM_HOST" "$MITM_PORT"
       printf '  查看日志:  dsh-sandbox logs %s\n' "$task_id"
       printf '  停止沙箱:  dsh-sandbox stop %s\n' "$task_id"
       printf '====================================================\n'
@@ -1399,348 +1226,7 @@ cmd_start() {
     fi
   fi
 
-  if [[ "$DSH_RUNTIME" == "docker" ]]; then
-    run_docker_sandbox "$task_id" "$task_port" "$workspace_dir" "${extra_cmd[@]}"
-    return $?
-  fi
-
-  # Ephemeral writable .dsh copy destroyed automatically on exit
-  EPHEMERAL_DSH="$(mktemp -d "/tmp/dsh-ephemeral-${task_id}-XXXXXX")"
-  chmod 700 "$EPHEMERAL_DSH"
-
-  CLEANED_UP=0
-  ACTIVE_TASK_ID="$task_id"
-  ACTIVE_TASK_PORT="$task_port"
-  ACTIVE_WORKSPACE_DIR="$workspace_dir"
-  ACTIVE_AUTH_URL_FILE="${RUNS_DIR}/${task_id}/auth-url"
-  ACTIVE_PID_FILE="${RUNS_DIR}/${task_id}/sandbox.pid"
-  ACTIVE_SYSTEMD_SCOPED="false"
-  rm -f "$ACTIVE_AUTH_URL_FILE" 2>/dev/null || true
-  printf '%s\n' "$$" > "$ACTIVE_PID_FILE"
-  cleanup_ephemeral() {
-    local rc=$?
-    if [[ "${CLEANED_UP:-0}" -eq 0 ]]; then
-      CLEANED_UP=1
-      if [[ -n "${EPHEMERAL_DSH:-}" && -e "${EPHEMERAL_DSH}" ]]; then
-        if [[ -x /usr/local/sbin/dsh-sandbox-ephemeral ]]; then
-          sudo -n /usr/local/sbin/dsh-sandbox-ephemeral destroy "$EPHEMERAL_DSH" 2>/dev/null || rm -rf "$EPHEMERAL_DSH" 2>/dev/null || true
-        else
-          rm -rf "$EPHEMERAL_DSH" 2>/dev/null || true
-        fi
-      fi
-      rm -f "${ACTIVE_AUTH_URL_FILE:-}" "${ACTIVE_PID_FILE:-}" 2>/dev/null || true
-      append_run_record "stop" "${ACTIVE_TASK_ID:-unknown}" "$$" "${ACTIVE_WORKSPACE_DIR:-}" "${EPHEMERAL_DSH:-}" "${ACTIVE_SYSTEMD_SCOPED:-false}" "$rc" "${ACTIVE_TASK_PORT:-}" || true
-      log_info "Task '${ACTIVE_TASK_ID:-unknown}' (port=${ACTIVE_TASK_PORT:-?}) exited (code=${rc}); ephemeral .dsh destroyed. Workspace preserved at: ${ACTIVE_WORKSPACE_DIR:-}"
-    fi
-  }
-  trap cleanup_ephemeral EXIT INT TERM HUP
-
-  # Clone base.dsh -> EPHEMERAL_DSH preserving permissions & symlinks
-  if [[ -d "$BASE_DSH_DIR" ]]; then
-    cp -a "${BASE_DSH_DIR}/." "$EPHEMERAL_DSH/" 2>/dev/null || true
-  fi
-  mkdir -p "${EPHEMERAL_DSH}/integrations"
-  local task_sessions_dir="${RUNS_DIR}/${task_id}/sessions"
-  if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
-    mkdir -p "$task_sessions_dir" "${EPHEMERAL_DSH}/sessions"
-  fi
-  python3 "$SANITIZE_PY" --apply-task-id "$EPHEMERAL_DSH" "$task_id"
-
-  # Grant per-task RW ACLs on workspace, task sessions & independent sandbox integrations, and chown EPHEMERAL_DSH to dshbox
-  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
-    local caller_user="${USER:-$(id -un)}"
-    setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${RUNS_DIR}/${task_id}"
-    setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$workspace_dir"
-    if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
-      setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$task_sessions_dir"
-    fi
-    setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$INTEGRATIONS_DIR"
-    if [[ -x /usr/local/sbin/dsh-sandbox-ephemeral ]]; then
-      sudo -n /usr/local/sbin/dsh-sandbox-ephemeral chown "$EPHEMERAL_DSH"
-    else
-      setfacl -R -m "u:${DSH_SANDBOX_USER}:rwX" "$EPHEMERAL_DSH"
-    fi
-  fi
-
-  local placeholder="sk-sandbox-${task_id}"
-  local proxy_url="http://${MITM_HOST}:${MITM_PORT}"
-  local ca_in_sandbox="/etc/ssl/certs/ca-certificates.crt"
-
-  # Build bwrap arguments
-  local -a bwrap_args=(
-    --unshare-all
-    --share-net
-    --die-with-parent
-    --new-session
-    --proc /proc
-    --dev /dev
-    --tmpfs /dev/shm
-    --tmpfs /tmp
-    --tmpfs /run
-    --tmpfs /var/tmp
-    --ro-bind /usr /usr
-    --ro-bind-try /bin /bin
-    --ro-bind-try /sbin /sbin
-    --ro-bind-try /lib /lib
-    --ro-bind-try /lib64 /lib64
-    --ro-bind /etc /etc
-    --ro-bind-try /opt /opt
-    --ro-bind-try /usr/local /usr/local
-    --ro-bind "$CA_BUNDLE_FILE" "$ca_in_sandbox"
-    --tmpfs "$HOME"
-  )
-
-  # Mount common user-space toolchains read-only
-  local -a user_toolchains=(
-    "${HOME}/.local"
-    "${HOME}/.nvm"
-    "${HOME}/.pyenv"
-    "${HOME}/.cargo"
-    "${HOME}/.rustup"
-    "${HOME}/.uv"
-    "${HOME}/.npm-global"
-    "${HOME}/.bun"
-    "${HOME}/.go"
-    "${HOME}/go"
-    "${HOME}/.volta"
-    "${HOME}/.asdf"
-    "${HOME}/.mise"
-  )
-  local tc
-  for tc in "${user_toolchains[@]}"; do
-    bwrap_args+=(--ro-bind-try "$tc" "$tc")
-  done
-
-  # Isolate host Agent Browser profile (~/.local/share/ego-lite-linux) with a fresh writable tmpfs
-  if [[ -d "${HOME}/.local/share/ego-lite-linux" ]]; then
-    bwrap_args+=(--tmpfs "${HOME}/.local/share/ego-lite-linux")
-  fi
-
-  # Auto-detect patched dsh binary (prefer DSH_BIN -> ~/workplace/dsh -> PATH) & node runtime
-  local dsh_bin=""
-  if [[ -n "${DSH_BIN:-}" && -x "${DSH_BIN}" ]]; then
-    dsh_bin="${DSH_BIN}"
-  elif [[ -x "${HOME}/workplace/dsh/node_modules/.bin/dsh" ]]; then
-    dsh_bin="${HOME}/workplace/dsh/node_modules/.bin/dsh"
-  elif command -v dsh >/dev/null 2>&1; then
-    dsh_bin="$(command -v dsh)"
-  fi
-
-  if [[ -d "${HOME}/workplace/dsh" ]]; then
-    bwrap_args+=(--ro-bind-try "${HOME}/workplace/dsh" "${HOME}/workplace/dsh")
-  fi
-
-  local runtime_bin
-  for runtime_bin in dsh node; do
-    local bin_path=""
-    if [[ "$runtime_bin" == "dsh" ]]; then
-      bin_path="$dsh_bin"
-    elif command -v "$runtime_bin" >/dev/null 2>&1; then
-      bin_path="$(command -v "$runtime_bin")"
-    fi
-    if [[ -n "$bin_path" ]]; then
-      local bin_real bin_dir bin_prefix
-      bin_real="$(readlink -f "$bin_path" 2>/dev/null || printf '%s' "$bin_path")"
-      bin_dir="$(dirname "$bin_real")"
-      bin_prefix="$(dirname "$bin_dir")"
-      local mount_target
-      for mount_target in "$(dirname "$bin_path")" "$bin_dir" "$bin_prefix"; do
-        case "$mount_target" in
-          /|/usr|/usr/*|/bin|/sbin|/opt|/opt/*|/usr/local|/usr/local/*|"$HOME")
-            ;;
-          "${HOME}/.local"|"${HOME}/.local"/*|"${HOME}/.nvm"/*|"${HOME}/.pyenv"/*|"${HOME}/.cargo"/*|"${HOME}/.uv"/*|"${HOME}/.npm-global"/*|"${HOME}/workplace/dsh"|"${HOME}/workplace/dsh"/*)
-            ;;
-          *)
-            # Only mount bin_prefix if it ends with a bin dir (e.g. ~/.hermes/node for .../node/bin/node)
-            if [[ "$mount_target" == "$bin_prefix" && "$(basename "$bin_dir")" != "bin" ]]; then
-              continue
-            fi
-            if [[ -d "$mount_target" ]]; then
-              bwrap_args+=(--ro-bind-try "$mount_target" "$mount_target")
-            fi
-            ;;
-        esac
-      done
-    fi
-  done
-
-  # Mount ephemeral writable .dsh, independent sandbox integrations, optional per-task sessions, and persistent /workspace
-  bwrap_args+=(
-    --bind "$EPHEMERAL_DSH" "${HOME}/.dsh"
-    --bind "$INTEGRATIONS_DIR" "${HOME}/.dsh/integrations"
-    --bind "$workspace_dir" /workspace
-    --chdir /workspace
-  )
-  if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
-    bwrap_args+=(--bind "$task_sessions_dir" "${HOME}/.dsh/sessions")
-  fi
-
-  # Overlay heavy immutable runtime dirs (e.g. profiles/web/node_modules, electron) strictly read-only
-  if [[ -r "$MITM_STATE_FILE" ]]; then
-    local rel_ov
-    while IFS= read -r rel_ov; do
-      [[ -z "$rel_ov" ]] && continue
-      if [[ -d "${DSH_SOURCE_DIR}/${rel_ov}" ]]; then
-        mkdir -p "${EPHEMERAL_DSH}/${rel_ov}"
-        bwrap_args+=(--ro-bind "${DSH_SOURCE_DIR}/${rel_ov}" "${HOME}/.dsh/${rel_ov}")
-      fi
-    done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("ro_overlay_dirs", [])))' "$MITM_STATE_FILE" 2>/dev/null || true)
-  fi
-
-  local ego_bridge_port=$((53821 + task_port - DSH_PORT_START))
-  if (( ego_bridge_port <= 53820 || ego_bridge_port > 65000 )); then
-    ego_bridge_port=53821
-  fi
-
-  # Clean environment & inject safe vars + proxy + certs + placeholder API keys
-  bwrap_args+=(
-    --clearenv
-    --setenv HOME "$HOME"
-    --setenv USER "$sandbox_user"
-    --setenv LOGNAME "$sandbox_user"
-    --setenv SHELL "/bin/bash"
-    --setenv TERM "${TERM:-xterm-256color}"
-    --setenv LANG "${LANG:-C.UTF-8}"
-    --setenv PATH "${PATH:-/usr/local/bin:/usr/bin:/bin}"
-    --setenv DSH_IN_SANDBOX "1"
-    --setenv DSH_SANDBOX_TASK_ID "$task_id"
-    --setenv DSH_SANDBOX_HOST "$DSH_WEB_HOST"
-    --setenv DSH_SANDBOX_PORT "$task_port"
-    --setenv EGO_LOGIN_EXTENSION_PORT "$ego_bridge_port"
-    --setenv EGO_LINUX_STATE_DIR "/tmp/ego-state"
-    --setenv XDG_DATA_HOME "/tmp/xdg-data"
-    --setenv XDG_STATE_HOME "/tmp/xdg-state"
-    --setenv XDG_CACHE_HOME "/tmp/xdg-cache"
-    --setenv XDG_CONFIG_HOME "/tmp/xdg-config"
-    --setenv HTTP_PROXY "$proxy_url"
-    --setenv HTTPS_PROXY "$proxy_url"
-    --setenv ALL_PROXY "$proxy_url"
-    --setenv http_proxy "$proxy_url"
-    --setenv https_proxy "$proxy_url"
-    --setenv all_proxy "$proxy_url"
-    --setenv NO_PROXY "localhost,127.0.0.1"
-    --setenv no_proxy "localhost,127.0.0.1"
-    --setenv SSL_CERT_FILE "$ca_in_sandbox"
-    --setenv REQUESTS_CA_BUNDLE "$ca_in_sandbox"
-    --setenv NODE_EXTRA_CA_CERTS "$ca_in_sandbox"
-    --setenv CURL_CA_BUNDLE "$ca_in_sandbox"
-    --setenv GIT_SSL_CAINFO "$ca_in_sandbox"
-  )
-
-  # Collect all API key env var names: defaults + discovered during sync + currently set *_API_KEY in host env
-  local -A api_key_var_set=()
-  local v
-  for v in "${DEFAULT_API_KEY_VARS[@]}"; do
-    api_key_var_set["$v"]=1
-  done
-
-  if [[ -r "$MITM_STATE_FILE" ]]; then
-    while IFS= read -r v; do
-      [[ -n "$v" ]] && api_key_var_set["$v"]=1
-    done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("env_key_names", [])))' "$MITM_STATE_FILE" 2>/dev/null || true)
-  fi
-
-  while IFS='=' read -r k _; do
-    if [[ "$k" =~ ^[A-Z0-9_]*(API_KEY|APIKEY|SECRET_KEY)$ ]]; then
-      api_key_var_set["$k"]=1
-    elif [[ "$k" =~ ^[A-Z0-9_]*(BASE_URL|API_BASE|MODEL)$ ]]; then
-      bwrap_args+=(--setenv "$k" "${!k}")
-    fi
-  done < <(env)
-
-  local excluded_keys_csv=",${DSH_SANDBOX_EXCLUDE_KEYS:-DEEPSEEK_API_KEY},"
-  for v in "${!api_key_var_set[@]}"; do
-    if [[ "$excluded_keys_csv" == *",${v},"* ]]; then
-      continue
-    fi
-    bwrap_args+=(--setenv "$v" "$placeholder")
-  done
-
-  # Determine entrypoint command inside sandbox
-  local -a exec_cmd=()
-  if [[ ${#extra_cmd[@]} -gt 0 ]]; then
-    exec_cmd=("${extra_cmd[@]}")
-  elif [[ -n "$dsh_bin" ]]; then
-    exec_cmd=("$dsh_bin" "web" "--host" "$DSH_WEB_HOST" "--port" "$task_port" "--no-open")
-  else
-    log_warn "'dsh' binary not found in PATH; launching interactive /bin/bash inside sandbox."
-    exec_cmd=("/bin/bash" "-i")
-  fi
-
-  # Check if systemd-run --user --scope is available for 4C8G cgroup limits (skip if already inside daemon service)
-  local -a runner_prefix=()
-  if [[ "$is_daemon_worker" -eq 1 ]]; then
-    ACTIVE_SYSTEMD_SCOPED="true"
-  elif command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -- true >/dev/null 2>&1; then
-    ACTIVE_SYSTEMD_SCOPED="true"
-    local unit_safe
-    unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
-    runner_prefix=(
-      systemd-run --user --scope
-      "--unit=dsh-sandbox-${unit_safe}-$$"
-      -p "MemoryMax=${DSH_MEM_MAX}"
-      -p "CPUQuota=${DSH_CPU_QUOTA}"
-      -p "TasksMax=${DSH_TASKS_MAX}"
-      --
-    )
-    log_info "Launching task '${task_id}' with systemd-run limits (MemoryMax=${DSH_MEM_MAX}, CPUQuota=${DSH_CPU_QUOTA}, TasksMax=${DSH_TASKS_MAX})"
-  else
-    log_warn "systemd-run --user --scope unavailable; gracefully falling back to direct bwrap."
-  fi
-
-  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
-    log_info "Firewall:  ENFORCED (iptables uid=${DSH_SANDBOX_USER} -> ONLY ${MITM_HOST}:${MITM_PORT})"
-  else
-    log_warn "Firewall:  BYPASSED (DSH_ENFORCE_IPTABLES=0)"
-  fi
-  log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
-  log_info "Auth URL:  query anytime with: dsh-sandbox auth ${task_id}"
-  log_info "Workspace: ${workspace_dir} -> /workspace"
-  log_info "Proxy:     ${proxy_url} (placeholder: ${placeholder})"
-  append_run_record "start" "$task_id" "$$" "$workspace_dir" "$EPHEMERAL_DSH" "$ACTIVE_SYSTEMD_SCOPED" "0" "$task_port"
-
-  local capture_auth=0
-  if [[ ${#extra_cmd[@]} -eq 0 && -n "$dsh_bin" ]]; then
-    capture_auth=1
-  fi
-
-  set +e
-  if [[ "$capture_auth" -eq 1 ]]; then
-    # Stream dsh web output live while capturing its per-process ?token=... auth URL
-    "${runner_prefix[@]}" "${bwrap_exec[@]}" "${bwrap_args[@]}" -- "${exec_cmd[@]}" 2>&1 | \
-      python3 -u -c '
-import os, re, sys
-from pathlib import Path
-
-auth_file = Path(sys.argv[1])
-pat = re.compile(r"(https?://[^\s]+(?:\?|&)token=[A-Za-z0-9._-]+)")
-try:
-    for line in sys.stdin:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        m = pat.search(line)
-        if m:
-            url = m.group(1)
-            try:
-                auth_file.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(str(auth_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(url + "\n")
-            except OSError:
-                pass
-except (KeyboardInterrupt, BrokenPipeError):
-    pass
-' "$ACTIVE_AUTH_URL_FILE"
-    local rc="${PIPESTATUS[0]}"
-  else
-    "${runner_prefix[@]}" "${bwrap_exec[@]}" "${bwrap_args[@]}" -- "${exec_cmd[@]}"
-    local rc=$?
-  fi
-  set -e
-  (exit "$rc") || true
-  cleanup_ephemeral
-  trap - EXIT INT TERM HUP
-  return "$rc"
+  run_docker_sandbox "$task_id" "$task_port" "$workspace_dir" "${extra_cmd[@]}"
 }
 
 cmd_status() {
@@ -1749,7 +1235,7 @@ cmd_status() {
   if [[ "$DSH_ENFORCE_IPTABLES" != "1" ]]; then
     fw_state="BYPASSED (DSH_ENFORCE_IPTABLES=0)"
   elif is_firewall_enforced; then
-    fw_state="ENFORCED (uid=${DSH_SANDBOX_USER} -> ONLY ${MITM_HOST}:${MITM_PORT})"
+    fw_state="ENFORCED (Docker ${DSH_DOCKER_BRIDGE} --internal, icc=false -> ONLY ${MITM_HOST}:${MITM_PORT})"
   fi
   python3 - "$MITM_STATE_FILE" "$MITM_PID_FILE" "$RUNS_DIR" "$RUNS_LOG_FILE" "$AUDIT_LOG_FILE" "$DSH_WEB_HOST" "$DSH_PORT_START" "$DSH_PORT_END" "$fw_state" "${MITM_UPSTREAM:-direct}" <<'PYEOF'
 import json, os, socket, sys
@@ -2030,15 +1516,11 @@ cmd_delete() {
   # Stop any running daemon service / scope / process for this task
   cmd_stop "$task_id" >/dev/null 2>&1 || true
 
-  # Remove ephemeral dirs and task directory (releases pinned port + workspace)
+  # Remove ephemeral config dirs and task directory (releases pinned port + workspace + home + sessions)
   local eph_left
-  for eph_left in /tmp/dsh-ephemeral-"${task_id}"-*; do
+  for eph_left in /tmp/dsh-docker-cfg-"${task_id}"-*; do
     [[ -e "$eph_left" ]] || continue
-    if [[ -x /usr/local/sbin/dsh-sandbox-ephemeral ]]; then
-      sudo -n /usr/local/sbin/dsh-sandbox-ephemeral destroy "$eph_left" 2>/dev/null || rm -rf "$eph_left" 2>/dev/null || true
-    else
-      rm -rf "$eph_left" 2>/dev/null || true
-    fi
+    rm -rf "$eph_left" 2>/dev/null || true
   done
   rm -rf "$task_dir"
   append_run_record "delete" "$task_id" "$$" "${task_dir}/workspace" "" "false" "0" "${task_port/-/}" || true
@@ -2101,7 +1583,7 @@ cmd_menu() {
   while true; do
     [[ -t 1 ]] && clear
     printf '====================================================\n'
-    printf '   dsh 安全测试沙箱 快速启动菜单 (bwrap + mitmproxy)\n'
+    printf '   dsh 安全测试沙箱 快速启动菜单 (Docker + mitmproxy)\n'
     printf '====================================================\n'
     printf '  [1] 正常模式 (退出菜单进入 Shell，后台沙箱继续运行)\n'
     printf '  [2] 启动新安全测试沙箱 (后台常驻)\n'
@@ -2275,7 +1757,7 @@ Subcommands:
   auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
   config [show|edit|path]                           View or edit unified config file (~/.dsh-sandbox/sandbox.env)
   build                                             Build or rebuild the isolated Docker sandbox image (dsh-sandbox:latest)
-  setup-firewall                                    Configure reboot-persistent iptables mandatory proxy rules (Docker br-dshbox + dshbox)
+  setup-firewall                                    Configure reboot-persistent Docker bridge firewall (br-dshbox -> mitmproxy only)
   sync                                              Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
   status                                            Show mitmproxy status, firewall guard, workspaces, pinned ports, runs, and audit
   stop-mitm                                         Stop mitmproxy and wipe in-memory API keys
