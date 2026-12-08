@@ -1745,15 +1745,16 @@ cmd_menu() {
 
 usage() {
   cat <<'EOF'
-Usage: dsh-sandbox.sh <subcommand> [args...]
+Usage: dsh-sandbox <subcommand> [args...]
+       dsh-sandbox -h | --help | help
 
 Subcommands:
   menu                                              Interactive startup selection menu
-  start [task_id] [--port N] [--fg] [-- cmd...]     Start dsh web in background daemon (or foreground with --fg / -- cmd)
-  stop <task_id>                                    Stop a running background sandbox (preserves workspace, sessions & pinned port)
-  restart <task_id>                                 Restart an existing sandbox keeping its pinned port, workspace & sessions
+  start [task_id] [--port N] [--fg] [-- cmd...]     Start dsh web in background Docker sandbox (or foreground with --fg / -- cmd)
+  stop <task_id>                                    Stop a running sandbox (preserves workspace, home, sessions & pinned port)
+  restart <task_id>                                 Restart an existing sandbox keeping its pinned port, workspace, home & sessions
   logs <task_id> [lines]                            Show recent logs of a background sandbox
-  delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop daemon, free pinned port & remove workspace)
+  delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop container, free pinned port & remove all task data)
   auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
   config [show|edit|path]                           View or edit unified config file (~/.dsh-sandbox/sandbox.env)
   build                                             Build or rebuild the isolated Docker sandbox image (dsh-sandbox:latest)
@@ -1763,25 +1764,36 @@ Subcommands:
   stop-mitm                                         Stop mitmproxy and wipe in-memory API keys
   shell-hook                                        Print ~/.bashrc / ~/.zshrc startup hook snippet
 
-Environment variables:
+Environment variables (also configurable in ~/.dsh-sandbox/sandbox.env):
+  DSH_DOCKER_IMAGE             Docker image name (default: dsh-sandbox:latest)
   DSH_SOURCE_DIR               Source .dsh directory (default: ~/.dsh)
   DSH_SANDBOX_ROOT             Sandbox state root (default: ~/.dsh-sandbox)
+  DSH_MITM_HOST                mitmproxy listen IP on Docker bridge (default: 172.30.200.1)
   DSH_MITM_PORT                mitmproxy listen port (default: 18080)
-  DSH_WEB_HOST                 dsh web bind host inside sandbox (default: 127.0.0.1)
+  DSH_MITM_UPSTREAM            Optional upstream proxy (e.g. Caido http://127.0.0.1:18082)
+  DSH_WEB_HOST                 Host LAN IP for Web UI forwarding (auto-detected)
   DSH_WEB_PORT                 Explicitly pin a specific port for this task
   DSH_PORT_START               Fixed sandbox port range start (default: 19100)
   DSH_PORT_END                 Fixed sandbox port range end (default: 19199)
-  DSH_EXTRA_SKIP_DIRS          Extra comma/colon-separated dirs to skip during sync
+  DSH_PERSIST_TASK_SESSIONS    Persist per-task home/storages/sessions across restarts (default: 1)
   DSH_EXTRA_ALLOWED_HOSTS      Extra comma/colon-separated allowed model API domains
-  DSH_MEM_MAX                  systemd-run MemoryMax (default: 1536M)
-  DSH_CPU_QUOTA                systemd-run CPUQuota (default: 150%)
-  DSH_TASKS_MAX                systemd-run TasksMax (default: 128)
+  DSH_MEM_MAX                  Docker container memory limit (default: 1536M)
+  DSH_CPU_QUOTA                Docker container CPU quota (default: 150%)
+  DSH_TASKS_MAX                Docker container PIDs limit (default: 256)
 EOF
 }
 
 main() {
   local subcmd="${1:-menu}"
   shift || true
+
+  # Support -h / --help on any subcommand (e.g. dsh-sandbox start -h)
+  if [[ "$subcmd" != "-h" && "$subcmd" != "--help" && "$subcmd" != "help" ]]; then
+    if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+      usage
+      return 0
+    fi
+  fi
 
   case "$subcmd" in
     menu)
