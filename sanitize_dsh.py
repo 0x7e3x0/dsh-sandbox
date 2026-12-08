@@ -260,11 +260,26 @@ def extract_host(raw: Any) -> str | None:
     return host
 
 
+DEFAULT_SKIP_SANITIZE_FILES = {
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "package.json",
+    "pnpm-workspace.yaml",
+    "tsconfig.json",
+    "jsconfig.json",
+}
+
+SEMVER_RE = re.compile(r"^[~^>=<*v]{0,2}\d+\.\d+\.\d+")
+
 def is_real_secret(val: Any) -> bool:
     if not isinstance(val, str):
         return False
     s = val.strip()
     if len(s) < 8:
+        return False
+    if any(c.isspace() for c in s):
+        return False
+    if SEMVER_RE.match(s):
         return False
     if PLACEHOLDER_PREFIX_RE.match(s):
         return False
@@ -736,6 +751,8 @@ def sanitize_tree(root_dir: Path, collector: SecretCollector) -> None:
             if fpath.is_symlink():
                 continue
             low = fname.lower()
+            if low in DEFAULT_SKIP_SANITIZE_FILES or low.endswith(".bak") or ".bak-" in low or ".bak." in low:
+                continue
             suffix = fpath.suffix.lower()
             if suffix in (".json", ".jsonc"):
                 sanitize_json_file(fpath, collector)

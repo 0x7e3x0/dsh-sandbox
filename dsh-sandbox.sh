@@ -615,6 +615,13 @@ print(json.dumps(d.get("ro_overlay_dirs", [])))
 
   build_ca_bundle
 
+  # Refresh read-only ACL on ~/workplace/dsh so dshbox can read newly patched/upgraded files
+  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]] && id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
+    if [[ -d "${HOME}/workplace/dsh" ]]; then
+      setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/workplace/dsh" 2>/dev/null || true
+    fi
+  fi
+
   local mitm_pid
   mitm_pid="$(cat "$MITM_PID_FILE")"
   write_mitm_state "running" "$mitm_pid" "$(utc_now)" \
@@ -782,7 +789,14 @@ cmd_start() {
     cmd_sync || return 1
   fi
   if [[ ! -r "$CA_BUNDLE_FILE" ]]; then
-    build_ca_bundle || return 1
+    build_ca_bundle
+
+  # Refresh read-only ACL on ~/workplace/dsh so dshbox can read newly patched/upgraded files
+  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]] && id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
+    if [[ -d "${HOME}/workplace/dsh" ]]; then
+      setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/workplace/dsh" 2>/dev/null || true
+    fi
+  fi || return 1
   fi
 
   local workspace_dir="${RUNS_DIR}/${task_id}/workspace"
