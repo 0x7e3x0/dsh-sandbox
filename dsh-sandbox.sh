@@ -618,14 +618,34 @@ ensure_docker_network() {
 
 cmd_build() {
   require_cmd docker
+  local dsh_version=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --version|-v)
+        dsh_version="${2:-}"
+        shift 2
+        ;;
+      --version=*)
+        dsh_version="${1#*=}"
+        shift
+        ;;
+      *)
+        log_err "Unknown option for build: $1 (supported: --version <ver>)"
+        return 1
+        ;;
+    esac
+  done
   local -a build_args=()
+  if [[ -n "$dsh_version" ]]; then
+    build_args+=(--build-arg "DSH_VERSION=${dsh_version}")
+  fi
   if [[ -n "${HTTP_PROXY:-}" ]]; then
     build_args+=(--build-arg "HTTP_PROXY=${HTTP_PROXY}")
   fi
   if [[ -n "${HTTPS_PROXY:-}" ]]; then
     build_args+=(--build-arg "HTTPS_PROXY=${HTTPS_PROXY}")
   fi
-  log_info "Building Docker image '${DSH_DOCKER_IMAGE}' from ${SCRIPT_DIR}..."
+  log_info "Building Docker image '${DSH_DOCKER_IMAGE}'${dsh_version:+ (dsh=${dsh_version})} from ${SCRIPT_DIR}..."
   DOCKER_BUILDKIT=0 docker build "${build_args[@]}" -t "$DSH_DOCKER_IMAGE" "$SCRIPT_DIR"
   log_info "Docker image '${DSH_DOCKER_IMAGE}' built successfully."
 }
@@ -1023,6 +1043,7 @@ run_docker_sandbox() {
     --memory "$docker_mem"
     --cpus "$docker_cpus"
     --pids-limit "$DSH_TASKS_MAX"
+    --ulimit nofile=4096:4096
     --shm-size "$DSH_DOCKER_SHM_SIZE"
     --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g
     -v "${CA_BUNDLE_FILE}:${ca_in_sandbox}:ro"
@@ -1315,16 +1336,47 @@ cmd_start() {
   run_docker_sandbox "$task_id" "$task_port" "$workspace_dir" "${extra_cmd[@]}"
 }
 
+cmd_shell() {
+  ensure_dirs
+  require_cmd docker
+  local task_id="${1:-}"
+  if [[ -z "$task_id" ]]; then
+    log_err "Usage: dsh-sandbox shell <task_id> [-- cmd...]"
+    return 1
+  fi
+  shift
+  validate_task_id "$task_id"
+  if [[ "${1:-}" == "--" ]]; then
+    shift
+  fi
+
+  local unit_safe
+  unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
+  local cname="dsh-sandbox-${unit_safe}"
+  if [[ -z "$(docker ps -q -f "name=^/${cname}$" 2>/dev/null || true)" ]]; then
+    log_err "Sandbox '${task_id}' (${cname}) is not running. Start it first with: dsh-sandbox start ${task_id}"
+    return 1
+  fi
+
+  local -a tty_flags=(-i)
+  [[ -t 0 ]] && tty_flags+=(-t)
+  if [[ $# -gt 0 ]]; then
+    docker exec "${tty_flags[@]}" "$cname" "$@"
+  else
+    docker exec "${tty_flags[@]}" "$cname" /bin/bash
+  fi
+}
+
 cmd_status() {
   ensure_dirs
   local fw_state="NOT CONFIGURED"
   if [[ "$DSH_ENFORCE_IPTABLES" != "1" ]]; then
     fw_state="BYPASSED (DSH_ENFORCE_IPTABLES=0)"
   elif is_firewall_enforced; then
-    fw_state="ENFORCED (Docker ${DSH_DOCKER_BRIDGE} --internal, icc=false -> ONLY ${MITM_HOST}:${MITM_PORT})"
+    fw_state="ENFORCED (Docker ${DSH_DOCKER_BRIDGE} --internal, icc=false -> ONLY ${MITM_HOST}:${MITM_PORT},:${DSH_LLM_GW_PORT})"
   fi
-  python3 - "$MITM_STATE_FILE" "$MITM_PID_FILE" "$RUNS_DIR" "$RUNS_LOG_FILE" "$AUDIT_LOG_FILE" "$DSH_WEB_HOST" "$DSH_PORT_START" "$DSH_PORT_END" "$fw_state" "${MITM_UPSTREAM:-direct}" <<'PYEOF'
-import json, os, socket, sys
+  python3 - "$MITM_STATE_FILE" "$MITM_PID_FILE" "$RUNS_DIR" "$RUNS_LOG_FILE" "$AUDIT_LOG_FILE" "$DSH_WEB_HOST" "$DSH_PORT_START" "$DSH_PORT_END" "$fw_state" "${MITM_UPSTREAM:-direct}" "$LLM_GW_PID_FILE" "${DSH_DOCKER_GATEWAY}:${DSH_LLM_GW_PORT}" <<'PYEOF'
+import json, os, re, socket, subprocess, sys
 from pathlib import Path
 
 mitm_state_path = Path(sys.argv[1])
@@ -1337,6 +1389,41 @@ port_start = sys.argv[7]
 port_end = sys.argv[8]
 fw_state = sys.argv[9]
 upstream_str = sys.argv[10]
+llm_gw_pid_path = Path(sys.argv[11])
+llm_gw_addr = sys.argv[12]
+
+def collect_docker_metrics() -> dict[str, str]:
+    metrics: dict[str, str] = {}
+    try:
+        ps = subprocess.run(
+            ["docker", "ps", "--filter", "name=^/dsh-sandbox-", "--format", "{{.Names}}"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        names = [n.strip() for n in ps.stdout.splitlines() if n.strip()]
+        if not names:
+            return metrics
+        rt_map: dict[str, str] = {}
+        insp = subprocess.run(
+            ["docker", "inspect", "-f", "{{.Name}} {{.HostConfig.Runtime}}", *names],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        for line in insp.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                rt_map[parts[0].lstrip("/")] = parts[1]
+        st = subprocess.run(
+            ["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}", *names],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        for line in st.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3:
+                cname, cpu, mem = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                rt = rt_map.get(cname, "runc")
+                metrics[cname] = f"runtime={rt} cpu={cpu} mem={mem}"
+    except Exception:
+        pass
+    return metrics
 
 def port_listening(host: str, port: int) -> bool:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1384,10 +1471,24 @@ print(f"    Web Dashboard:   {mitm_web_url}")
 print(f"    Keys in memory:  {state.get('keys_count', 0) if running else 0}")
 print(f"    Whitelisted:     {state.get('allowed_hosts_count', 0)} host(s)")
 print(f"    Last sync:       {state.get('synced_at', '-')}")
+llm_pid = None
+llm_running = False
+if llm_gw_pid_path.exists():
+    raw_lpid = llm_gw_pid_path.read_text(encoding="utf-8").strip()
+    if raw_lpid.isdigit():
+        llm_pid = int(raw_lpid)
+        try:
+            os.kill(llm_pid, 0)
+            llm_running = True
+        except OSError:
+            llm_running = False
+llm_label = f"RUNNING (http://{llm_gw_addr}/v1, PID {llm_pid})" if llm_running else "STOPPED"
+print(f"    LLM Gateway:     {llm_label}")
 print(f"    Sandbox Ports:   {web_host}:{port_start}-{port_end} (pinned per task)")
 print(f"    iptables Guard:  {fw_state}")
 
 # 2. Persistent workspaces & pinned ports
+docker_metrics = collect_docker_metrics()
 print(f"\n[2] Saved Workspaces ({runs_dir}):")
 if runs_dir.exists():
     tasks = sorted([p.name for p in runs_dir.iterdir() if p.is_dir()])
@@ -1404,7 +1505,10 @@ if runs_dir.exists():
                     port_str = raw_p
                     if port_listening(web_host, int(raw_p)):
                         live_str = "ACTIVE"
-            print(f"    - {t:<20} port={port_str:<5} [{live_str:<6}]  ({count} item(s) in workspace)")
+            unit_safe = re.sub(r"[^A-Za-z0-9_-]", "_", t)
+            cname = f"dsh-sandbox-{unit_safe}"
+            m_str = f"  [{docker_metrics[cname]}]" if cname in docker_metrics else ""
+            print(f"    - {t:<20} port={port_str:<5} [{live_str:<6}]  ({count} item(s) in workspace){m_str}")
     else:
         print("    (none)")
 else:
@@ -1840,10 +1944,11 @@ Subcommands:
   stop <task_id>                                    Stop a running sandbox (preserves workspace, home, sessions & pinned port)
   restart <task_id>                                 Restart an existing sandbox keeping its pinned port, workspace, home & sessions
   logs <task_id> [lines]                            Show recent logs of a background sandbox
+  shell|exec <task_id> [-- cmd...]                  Open an interactive bash shell (or run cmd) inside a running sandbox container
   delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop container, free pinned port & remove all task data)
   auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
   config [show|edit|path]                           View or edit unified config file (~/.dsh-sandbox/sandbox.env)
-  build                                             Build or rebuild the isolated Docker sandbox image (dsh-sandbox:latest)
+  build [--version <ver>]                           Build or rebuild the isolated Docker sandbox image (optional dsh version)
   setup-firewall                                    Configure reboot-persistent Docker bridge firewall (br-dshbox -> mitmproxy only)
   sync                                              Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
   status                                            Show mitmproxy status, firewall guard, workspaces, pinned ports, runs, and audit
@@ -1896,6 +2001,9 @@ main() {
       ;;
     logs)
       cmd_logs "$@"
+      ;;
+    shell|exec)
+      cmd_shell "$@"
       ;;
     delete|rm)
       cmd_delete "$@"

@@ -87,11 +87,12 @@ DSH_MITM_UPSTREAM_INSECURE="1"
 | :--- | :--- |
 | `dsh-box` / `dsh-sandbox menu` | 交互式快捷菜单 |
 | `dsh-sandbox -h` | 查看完整帮助（也支持 `dsh-sandbox <子命令> -h`） |
-| `dsh-sandbox build` | 构建/重建 `dsh-sandbox:latest` 镜像 |
+| `dsh-sandbox build [--version <ver>]` | 构建/重建 `dsh-sandbox:latest` 镜像（可指定 `dsh` 版本） |
 | `dsh-sandbox setup-firewall` | 配置 `br-dshbox` -> 宿主机 `DSH_DOCKER_IN` / `DSH_DOCKER_IN6` 防火墙（重启持久化） |
 | `dsh-sandbox config [show\|edit\|path]` | 查看或编辑 `~/.dsh-sandbox/sandbox.env`（自动脱敏展示密钥） |
 | `dsh-sandbox sync` | 只读同步配置并重载 `mitmproxy` 与 `llm_gateway` 内存密钥 |
 | `dsh-sandbox start <task> [--port N] [--fg] [-- cmd]` | 启动后台常驻沙箱（或前台执行自定义命令） |
+| `dsh-sandbox shell\|exec <task> [-- cmd]` | 一键进入运行中沙箱的交互式终端（或执行单条命令） |
 | `dsh-sandbox restart <task>` | 重启沙箱（保留固定端口、工作区列表、home 与会话） |
 | `dsh-sandbox stop <task>` | 停止沙箱（保留数据与固定端口） |
 | `dsh-sandbox delete [-f] <task>` | 彻底删除沙箱、释放端口并清空任务目录 |
