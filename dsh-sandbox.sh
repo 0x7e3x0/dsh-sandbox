@@ -55,8 +55,9 @@ STATE_DIR="${SANDBOX_ROOT}/state"
 LOGS_DIR="${SANDBOX_ROOT}/logs"
 CERTS_DIR="${SANDBOX_ROOT}/certs"
 
-# Isolated Docker network & image settings
+# Isolated Docker network, image & runtime settings (runsc=gVisor user-space kernel | runc=default)
 DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE:-dsh-sandbox:latest}"
+DSH_DOCKER_RUNTIME="${DSH_DOCKER_RUNTIME:-runsc}"
 DSH_DOCKER_NET="${DSH_DOCKER_NET:-dsh-sandbox-internal}"
 DSH_DOCKER_BRIDGE="${DSH_DOCKER_BRIDGE:-br-dshbox}"
 DSH_DOCKER_SUBNET="${DSH_DOCKER_SUBNET:-172.30.200.0/24}"
@@ -105,7 +106,7 @@ DSH_ENFORCE_IPTABLES="${DSH_ENFORCE_IPTABLES:-1}"
 
 # mitmproxy egress blacklist: block all private/internal IPs except DSH_ALLOW_PRIVATE_HOSTS
 DSH_BLOCK_PRIVATE_IPS="${DSH_BLOCK_PRIVATE_IPS:-1}"
-DSH_ALLOW_PRIVATE_HOSTS="${DSH_ALLOW_PRIVATE_HOSTS:-192.168.123.223,192.168.123.201}"
+DSH_ALLOW_PRIVATE_HOSTS="${DSH_ALLOW_PRIVATE_HOSTS:-192.168.123.223,192.168.123.201:3000}"
 DSH_BLOCKED_HOSTS="${DSH_BLOCKED_HOSTS:-}"
 
 # Persist per-task home/storages/sessions under runs/<task_id>/ (destroyed on delete)
@@ -171,8 +172,9 @@ DSH_WEB_HOST="${DSH_WEB_HOST}"
 DSH_PORT_START="19100"
 DSH_PORT_END="19199"
 
-# --- 3. Docker 隔离网络、mitmproxy 正向代理与上游串联 (Caido) ---
+# --- 3. Docker 隔离网络、gVisor 运行时、mitmproxy 正向代理与上游串联 (Caido) ---
 DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE}"
+DSH_DOCKER_RUNTIME="${DSH_DOCKER_RUNTIME}"
 DSH_DOCKER_NET="${DSH_DOCKER_NET}"
 DSH_DOCKER_BRIDGE="${DSH_DOCKER_BRIDGE}"
 DSH_DOCKER_SUBNET="${DSH_DOCKER_SUBNET}"
@@ -209,8 +211,8 @@ DSH_TASKS_MAX="256"
 DSH_ENFORCE_IPTABLES="1"
 # 禁止 mitmproxy 访问所有内网/环回/私有地址（含 DNS 解析到内网 IP 的域名）
 DSH_BLOCK_PRIVATE_IPS="1"
-# 允许代理放行的内网例外 IP/域名（逗号分隔，支持 IP / CIDR / host:port）
-DSH_ALLOW_PRIVATE_HOSTS="192.168.123.223,192.168.123.201"
+# 允许代理放行的内网例外 IP/域名（逗号分隔，建议精确到 host:port 防跳板绕过）
+DSH_ALLOW_PRIVATE_HOSTS="192.168.123.223,192.168.123.201:3000"
 # 额外禁止访问的黑名单（逗号分隔，支持域名、*.通配、IP、CIDR）
 DSH_BLOCKED_HOSTS=""
 EOF
@@ -291,6 +293,14 @@ MITM_PORT="${MITM_PORT}"
 /usr/sbin/iptables -A DSH_DOCKER_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 /usr/sbin/iptables -A DSH_DOCKER_IN -p tcp --dport "\$MITM_PORT" -j ACCEPT
 /usr/sbin/iptables -A DSH_DOCKER_IN -j DROP
+
+# IPv6: drop all container -> host traffic on internal bridge
+if [[ -x /usr/sbin/ip6tables ]]; then
+  /usr/sbin/ip6tables -N DSH_DOCKER_IN6 2>/dev/null || /usr/sbin/ip6tables -F DSH_DOCKER_IN6
+  /usr/sbin/ip6tables -C INPUT -i "\$BRIDGE" -j DSH_DOCKER_IN6 2>/dev/null \
+    || /usr/sbin/ip6tables -I INPUT 1 -i "\$BRIDGE" -j DSH_DOCKER_IN6
+  /usr/sbin/ip6tables -A DSH_DOCKER_IN6 -j DROP
+fi
 EOF
   sudo chmod 755 "$fw_script"
   sudo "$fw_script"
@@ -894,7 +904,8 @@ run_docker_sandbox() {
   local cname="dsh-sandbox-${unit_safe}"
   local task_sessions_dir="${RUNS_DIR}/${task_id}/sessions"
   local task_home_dir="${RUNS_DIR}/${task_id}/home"
-  mkdir -p "$workspace_dir" "$INTEGRATIONS_DIR"
+  local task_integrations_dir="${RUNS_DIR}/${task_id}/integrations"
+  mkdir -p "$workspace_dir" "$task_integrations_dir"
   if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
     mkdir -p "$task_sessions_dir" "$task_home_dir" "${task_home_dir}/.dsh/sessions" "${task_home_dir}/.dsh/integrations"
   fi
@@ -955,6 +966,7 @@ run_docker_sandbox() {
 
   local -a docker_args=(
     --rm
+    --read-only
     --name "$cname"
     --hostname "sandbox-${unit_safe}"
     --network "$DSH_DOCKER_NET"
@@ -962,22 +974,27 @@ run_docker_sandbox() {
     --security-opt no-new-privileges:true
     --memory "$docker_mem"
     --cpus "$docker_cpus"
-    --pids-limit 256
+    --pids-limit "$DSH_TASKS_MAX"
     --shm-size "$DSH_DOCKER_SHM_SIZE"
     --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g
     -v "${CA_BUNDLE_FILE}:${ca_in_sandbox}:ro"
     -v "${EPHEMERAL_DSH}:/etc/dsh-sandbox/base-config:ro"
     -v "${workspace_dir}:/workspace:rw"
   )
+  if [[ -n "${DSH_DOCKER_RUNTIME:-}" ]]; then
+    docker_args=(--runtime "$DSH_DOCKER_RUNTIME" "${docker_args[@]}")
+  fi
 
   if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
     docker_args+=(
       -v "${task_home_dir}:/home/node:rw"
       -v "${task_sessions_dir}:/home/node/.dsh/sessions:rw"
     )
+  else
+    docker_args+=(--tmpfs /home/node:rw,nosuid,nodev,size=512m)
   fi
   docker_args+=(
-    -v "${INTEGRATIONS_DIR}:/home/node/.dsh/integrations:rw"
+    -v "${task_integrations_dir}:/home/node/.dsh/integrations:rw"
     -e "DSH_IN_SANDBOX=1"
     -e "DSH_SANDBOX_TASK_ID=${task_id}"
     -e "DSH_SANDBOX_HOST=${DSH_WEB_HOST}"
@@ -1020,7 +1037,7 @@ run_docker_sandbox() {
     docker_args+=(-e "${v}=${placeholder}")
   done
 
-  log_info "Runtime:   Docker (${DSH_DOCKER_IMAGE}, --internal ${DSH_DOCKER_BRIDGE}, icc=false, cap-drop=ALL)"
+  log_info "Runtime:   Docker (${DSH_DOCKER_IMAGE}, runtime=${DSH_DOCKER_RUNTIME:-runc}, read-only, --internal ${DSH_DOCKER_BRIDGE}, icc=false, cap-drop=ALL)"
   log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
   log_info "Workspace: ${workspace_dir} -> /workspace"
   log_info "Proxy:     ${proxy_url} (placeholder: ${placeholder})"
