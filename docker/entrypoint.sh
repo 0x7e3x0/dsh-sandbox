@@ -7,15 +7,15 @@ BASE_CFG="/etc/dsh-sandbox/base-config"
 
 mkdir -p "${WEB_PROF}" "${DSH_DIR}/sessions" "${DSH_DIR}/integrations" "${HOME}/.pki/nssdb"
 
-# Initialize writable web profile backed by read-only baked-in /opt/dsh-profile-web/node_modules
+# Initialize writable web profile backed by read-only baked-in /opt/dsh/profile-web/node_modules
 if [[ ! -f "${WEB_PROF}/package.json" ]]; then
-  cp /opt/dsh-profile-web/package.json "${WEB_PROF}/package.json"
+  cp /opt/dsh/profile-web/package.json "${WEB_PROF}/package.json"
 fi
 if [[ ! -f "${WEB_PROF}/cordis.yml" ]]; then
-  cp /opt/dsh-profile-web/cordis.yml "${WEB_PROF}/cordis.yml"
+  cp /opt/dsh/profile-web/cordis.yml "${WEB_PROF}/cordis.yml"
 fi
 if [[ ! -e "${WEB_PROF}/node_modules" ]]; then
-  ln -s /opt/dsh-profile-web/node_modules "${WEB_PROF}/node_modules"
+  ln -s /opt/dsh/profile-web/node_modules "${WEB_PROF}/node_modules"
 fi
 
 # Overlay sanitized model/plugin config (cordis.patch.yml) from host base-config
@@ -42,4 +42,14 @@ if [[ $# -gt 0 ]]; then
 fi
 
 CONTAINER_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-exec dsh web --host "${CONTAINER_IP:-127.0.0.1}" --port "${DSH_SANDBOX_PORT:-19100}" --no-open
+PORT="${DSH_SANDBOX_PORT:-19100}"
+PUB_HOST="${DSH_SANDBOX_HOST:-}"
+declare -a EXTRA_WEB_ARGS=()
+if [[ -n "$PUB_HOST" ]]; then
+  EXTRA_WEB_ARGS+=(
+    --public-url "http://${PUB_HOST}:${PORT}"
+    --trusted-host "${PUB_HOST}:${PORT}"
+    --trusted-host "${PUB_HOST}"
+  )
+fi
+exec dsh web --host "${CONTAINER_IP:-127.0.0.1}" --port "${PORT}" --no-open "${EXTRA_WEB_ARGS[@]}"

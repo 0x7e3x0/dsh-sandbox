@@ -38,10 +38,11 @@ RUN npm init -y >/dev/null \
   && ln -sf /opt/dsh/node_modules/.bin/dsh /usr/local/bin/dsh \
   && npm cache clean --force
 
-# Pre-install clean web profile plugins (Agent Browser + core tools) into /opt/dsh-profile-web
-WORKDIR /opt/dsh-profile-web
-COPY docker/profile-web-package.json /opt/dsh-profile-web/package.json
-RUN printf '[]\n' > /opt/dsh-profile-web/cordis.yml \
+# Pre-install clean web profile plugins (Agent Browser + core tools) under /opt/dsh/profile-web
+# (nested under /opt/dsh so Node ESM resolution automatically finds @deepseek-ai/* peer packages in /opt/dsh/node_modules)
+WORKDIR /opt/dsh/profile-web
+COPY docker/profile-web-package.json /opt/dsh/profile-web/package.json
+RUN printf '[]\n' > /opt/dsh/profile-web/cordis.yml \
   && npm install --legacy-peer-deps --no-audit --no-fund \
   && npm cache clean --force
 
