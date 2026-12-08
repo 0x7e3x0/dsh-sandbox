@@ -69,6 +69,20 @@ AUDIT_LOG_FILE="${LOGS_DIR}/mitm-audit.jsonl"
 MITM_LOG_FILE="${LOGS_DIR}/mitmdump.log"
 CA_BUNDLE_FILE="${CERTS_DIR}/ca-bundle.pem"
 
+# Sandbox runtime backend: docker (strongest: isolated RootFS + internal NetNS) | bwrap (legacy)
+DSH_RUNTIME="${DSH_RUNTIME:-docker}"
+DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE:-dsh-sandbox:latest}"
+DSH_DOCKER_NET="${DSH_DOCKER_NET:-dsh-sandbox-internal}"
+DSH_DOCKER_BRIDGE="${DSH_DOCKER_BRIDGE:-br-dshbox}"
+DSH_DOCKER_SUBNET="${DSH_DOCKER_SUBNET:-172.30.200.0/24}"
+DSH_DOCKER_GATEWAY="${DSH_DOCKER_GATEWAY:-172.30.200.1}"
+DSH_DOCKER_SHM_SIZE="${DSH_DOCKER_SHM_SIZE:-512m}"
+TCP_FORWARDER_PY="${SCRIPT_DIR}/docker/tcp_forwarder.py"
+
+if [[ "$DSH_RUNTIME" == "docker" && "$MITM_HOST" == "127.0.0.1" ]]; then
+  MITM_HOST="$DSH_DOCKER_GATEWAY"
+fi
+
 # 4C8G default per-sandbox resource limits
 DSH_MEM_MAX="${DSH_MEM_MAX:-1536M}"
 DSH_CPU_QUOTA="${DSH_CPU_QUOTA:-150%}"
@@ -242,6 +256,10 @@ is_mitm_running() {
 }
 
 is_firewall_enforced() {
+  if [[ "$DSH_RUNTIME" == "docker" ]]; then
+    sudo -n /usr/sbin/iptables -C INPUT -i "$DSH_DOCKER_BRIDGE" -j DSH_DOCKER_IN >/dev/null 2>&1
+    return $?
+  fi
   id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1 || return 1
   sudo -n /usr/sbin/iptables -C OUTPUT -m owner --uid-owner "$DSH_SANDBOX_USER" -j "$DSH_IPTABLES_CHAIN" >/dev/null 2>&1
 }
@@ -296,6 +314,14 @@ if [[ -x /usr/sbin/ip6tables ]]; then
   /usr/sbin/ip6tables -A "\$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
   /usr/sbin/ip6tables -A "\$CHAIN" -j REJECT --reject-with icmp6-port-unreachable
 fi
+
+# Docker internal bridge (${DSH_DOCKER_BRIDGE}): container -> host ONLY allowed to MITM_PORT
+/usr/sbin/iptables -N DSH_DOCKER_IN 2>/dev/null || /usr/sbin/iptables -F DSH_DOCKER_IN
+/usr/sbin/iptables -C INPUT -i "${DSH_DOCKER_BRIDGE}" -j DSH_DOCKER_IN 2>/dev/null \
+  || /usr/sbin/iptables -I INPUT 1 -i "${DSH_DOCKER_BRIDGE}" -j DSH_DOCKER_IN
+/usr/sbin/iptables -A DSH_DOCKER_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+/usr/sbin/iptables -A DSH_DOCKER_IN -p tcp --dport "\$MITM_PORT" -j ACCEPT
+/usr/sbin/iptables -A DSH_DOCKER_IN -j DROP
 EOF
   sudo chmod 755 "$fw_script"
   sudo "$fw_script"
@@ -358,6 +384,7 @@ EOF
 # Managed by dsh-sandbox setup-firewall
 ${caller_user} ALL=(${DSH_SANDBOX_USER}) NOPASSWD: /usr/bin/bwrap
 ${caller_user} ALL=(root) NOPASSWD: /usr/sbin/iptables -C OUTPUT -m owner --uid-owner ${DSH_SANDBOX_USER} -j ${DSH_IPTABLES_CHAIN}
+${caller_user} ALL=(root) NOPASSWD: /usr/sbin/iptables -C INPUT -i ${DSH_DOCKER_BRIDGE} -j DSH_DOCKER_IN
 ${caller_user} ALL=(root) NOPASSWD: ${eph_script} chown /tmp/dsh-ephemeral-*
 ${caller_user} ALL=(root) NOPASSWD: ${eph_script} destroy /tmp/dsh-ephemeral-*
 EOF
@@ -642,10 +669,55 @@ cmd_stop_mitm() {
   write_mitm_state "stopped" "" "$(utc_now)" "0" "0" "0" "[]"
 }
 
+ensure_docker_network() {
+  require_cmd docker
+  local need_create=0
+  if ! docker network inspect "$DSH_DOCKER_NET" >/dev/null 2>&1; then
+    need_create=1
+  else
+    local is_int icc br
+    is_int="$(docker network inspect -f '{{.Internal}}' "$DSH_DOCKER_NET" 2>/dev/null || true)"
+    icc="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.enable_icc"}}' "$DSH_DOCKER_NET" 2>/dev/null || true)"
+    br="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "$DSH_DOCKER_NET" 2>/dev/null || true)"
+    if [[ "$is_int" != "true" || "$icc" != "false" || "$br" != "$DSH_DOCKER_BRIDGE" ]]; then
+      docker network rm "$DSH_DOCKER_NET" >/dev/null 2>&1 || true
+      need_create=1
+    fi
+  fi
+  if [[ "$need_create" -eq 1 ]]; then
+    log_info "Creating isolated internal Docker network '${DSH_DOCKER_NET}' (${DSH_DOCKER_BRIDGE}, ${DSH_DOCKER_SUBNET}, --internal, icc=false)..."
+    docker network create \
+      --internal \
+      --subnet "$DSH_DOCKER_SUBNET" \
+      --gateway "$DSH_DOCKER_GATEWAY" \
+      -o "com.docker.network.bridge.name=${DSH_DOCKER_BRIDGE}" \
+      -o "com.docker.network.bridge.enable_icc=false" \
+      "$DSH_DOCKER_NET" >/dev/null
+  fi
+}
+
+cmd_build() {
+  require_cmd docker
+  local -a build_args=()
+  if [[ -n "${HTTP_PROXY:-}" ]]; then
+    build_args+=(--build-arg "HTTP_PROXY=${HTTP_PROXY}")
+  fi
+  if [[ -n "${HTTPS_PROXY:-}" ]]; then
+    build_args+=(--build-arg "HTTPS_PROXY=${HTTPS_PROXY}")
+  fi
+  log_info "Building Docker image '${DSH_DOCKER_IMAGE}' from ${SCRIPT_DIR}..."
+  DOCKER_BUILDKIT=0 docker build "${build_args[@]}" -t "$DSH_DOCKER_IMAGE" "$SCRIPT_DIR"
+  log_info "Docker image '${DSH_DOCKER_IMAGE}' built successfully."
+}
+
 cmd_sync() {
   ensure_dirs
   require_cmd python3
   require_cmd mitmdump
+
+  if [[ "$DSH_RUNTIME" == "docker" ]]; then
+    ensure_docker_network
+  fi
 
   log_info "Read-only syncing ${DSH_SOURCE_DIR} -> ${BASE_DSH_DIR} (source will NEVER be modified)..."
   local secrets_json
@@ -828,6 +900,11 @@ is_task_running() {
   local task_id="$1"
   local unit_safe
   unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
+  if command -v docker >/dev/null 2>&1; then
+    if [[ -n "$(docker ps -q -f "name=^/dsh-sandbox-${unit_safe}$" 2>/dev/null || true)" ]]; then
+      return 0
+    fi
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     if systemctl --user is-active --quiet "dsh-sandbox-${unit_safe}.service" 2>/dev/null; then
       return 0
@@ -882,6 +959,13 @@ cmd_stop() {
     rm -f "$pid_file"
   fi
 
+  if command -v docker >/dev/null 2>&1; then
+    if [[ -n "$(docker ps -aq -f "name=^/dsh-sandbox-${unit_safe}$" 2>/dev/null || true)" ]]; then
+      docker rm -f "dsh-sandbox-${unit_safe}" >/dev/null 2>&1 || true
+      stopped=1
+    fi
+  fi
+
   rm -f "${RUNS_DIR}/${task_id}/auth-url" 2>/dev/null || true
   if [[ "$stopped" -eq 1 ]]; then
     log_info "Stopped sandbox '${task_id}' (workspace, sessions & pinned port preserved)."
@@ -919,9 +1003,208 @@ cmd_logs() {
   fi
 }
 
+run_docker_sandbox() {
+  local task_id="$1"
+  local task_port="$2"
+  local workspace_dir="$3"
+  shift 3
+  local -a extra_cmd=("$@")
+
+  ensure_docker_network
+
+  local unit_safe
+  unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
+  local cname="dsh-sandbox-${unit_safe}"
+  local task_sessions_dir="${RUNS_DIR}/${task_id}/sessions"
+  mkdir -p "$workspace_dir" "$INTEGRATIONS_DIR"
+  if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
+    mkdir -p "$task_sessions_dir"
+  fi
+
+  # Ephemeral config dir holding ONLY sanitized cordis.patch.yml (with task_id placeholder) & optional skills
+  EPHEMERAL_DSH="$(mktemp -d "/tmp/dsh-docker-cfg-${task_id}-XXXXXX")"
+  chmod 755 "$EPHEMERAL_DSH"
+  mkdir -p "${EPHEMERAL_DSH}/profiles/web"
+  if [[ -f "${BASE_DSH_DIR}/profiles/web/cordis.patch.yml" ]]; then
+    cp "${BASE_DSH_DIR}/profiles/web/cordis.patch.yml" "${EPHEMERAL_DSH}/profiles/web/cordis.patch.yml"
+  fi
+  if [[ -d "${BASE_DSH_DIR}/skills" ]]; then
+    cp -a "${BASE_DSH_DIR}/skills" "${EPHEMERAL_DSH}/skills" 2>/dev/null || true
+  fi
+  python3 "$SANITIZE_PY" --apply-task-id "$EPHEMERAL_DSH" "$task_id" >/dev/null 2>&1 || true
+
+  CLEANED_UP=0
+  ACTIVE_TASK_ID="$task_id"
+  ACTIVE_TASK_PORT="$task_port"
+  ACTIVE_WORKSPACE_DIR="$workspace_dir"
+  ACTIVE_AUTH_URL_FILE="${RUNS_DIR}/${task_id}/auth-url"
+  ACTIVE_PID_FILE="${RUNS_DIR}/${task_id}/sandbox.pid"
+  ACTIVE_DOCKER_NAME="$cname"
+  ACTIVE_FWD_PID=""
+  rm -f "$ACTIVE_AUTH_URL_FILE" 2>/dev/null || true
+  printf '%s\n' "$$" > "$ACTIVE_PID_FILE"
+
+  cleanup_docker_sandbox() {
+    local rc=$?
+    if [[ "${CLEANED_UP:-0}" -eq 0 ]]; then
+      CLEANED_UP=1
+      if [[ -n "${ACTIVE_FWD_PID:-}" ]]; then
+        kill "$ACTIVE_FWD_PID" 2>/dev/null || true
+      fi
+      if [[ -n "${ACTIVE_DOCKER_NAME:-}" ]]; then
+        docker rm -f "$ACTIVE_DOCKER_NAME" >/dev/null 2>&1 || true
+      fi
+      if [[ -n "${EPHEMERAL_DSH:-}" && -e "$EPHEMERAL_DSH" ]]; then
+        rm -rf "$EPHEMERAL_DSH" 2>/dev/null || true
+      fi
+      rm -f "${ACTIVE_AUTH_URL_FILE:-}" "${ACTIVE_PID_FILE:-}" 2>/dev/null || true
+      append_run_record "stop" "${ACTIVE_TASK_ID:-unknown}" "$$" "${ACTIVE_WORKSPACE_DIR:-}" "docker:${ACTIVE_DOCKER_NAME:-}" "true" "$rc" "${ACTIVE_TASK_PORT:-}" || true
+      log_info "Docker sandbox '${ACTIVE_TASK_ID:-unknown}' (port=${ACTIVE_TASK_PORT:-?}) exited (code=${rc}). Workspace preserved at: ${ACTIVE_WORKSPACE_DIR:-}"
+    fi
+  }
+  trap cleanup_docker_sandbox EXIT INT TERM HUP
+
+  # Convert DSH_MEM_MAX (e.g. 1536M -> 1536m) & DSH_CPU_QUOTA (e.g. 150% -> 1.5)
+  local docker_mem docker_cpus
+  docker_mem="$(printf '%s' "$DSH_MEM_MAX" | tr '[:upper:]' '[:lower:]')"
+  docker_cpus="$(python3 -c 'import sys; s=sys.argv[1].rstrip("%"); print(f"{max(0.25, float(s)/100.0):.2f}")' "$DSH_CPU_QUOTA" 2>/dev/null || printf '1.5')"
+
+  local placeholder="sk-sandbox-${task_id}"
+  local proxy_url="http://${MITM_HOST}:${MITM_PORT}"
+  local ca_in_sandbox="/etc/ssl/certs/ca-certificates.crt"
+
+  docker rm -f "$cname" >/dev/null 2>&1 || true
+
+  local -a docker_args=(
+    --rm
+    --name "$cname"
+    --hostname "sandbox-${unit_safe}"
+    --network "$DSH_DOCKER_NET"
+    --cap-drop=ALL
+    --security-opt no-new-privileges:true
+    --memory "$docker_mem"
+    --cpus "$docker_cpus"
+    --pids-limit 256
+    --shm-size "$DSH_DOCKER_SHM_SIZE"
+    --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g
+    -v "${CA_BUNDLE_FILE}:${ca_in_sandbox}:ro"
+    -v "${EPHEMERAL_DSH}:/etc/dsh-sandbox/base-config:ro"
+    -v "${workspace_dir}:/workspace:rw"
+    -v "${INTEGRATIONS_DIR}:/home/node/.dsh/integrations:rw"
+    -e "DSH_IN_SANDBOX=1"
+    -e "DSH_SANDBOX_TASK_ID=${task_id}"
+    -e "DSH_SANDBOX_HOST=${DSH_WEB_HOST}"
+    -e "DSH_SANDBOX_PORT=${task_port}"
+    -e "HTTP_PROXY=${proxy_url}"
+    -e "HTTPS_PROXY=${proxy_url}"
+    -e "ALL_PROXY=${proxy_url}"
+    -e "http_proxy=${proxy_url}"
+    -e "https_proxy=${proxy_url}"
+    -e "all_proxy=${proxy_url}"
+    -e "NO_PROXY=localhost,127.0.0.1"
+    -e "no_proxy=localhost,127.0.0.1"
+    -e "SSL_CERT_FILE=${ca_in_sandbox}"
+    -e "REQUESTS_CA_BUNDLE=${ca_in_sandbox}"
+    -e "NODE_EXTRA_CA_CERTS=${ca_in_sandbox}"
+    -e "CURL_CA_BUNDLE=${ca_in_sandbox}"
+    -e "GIT_SSL_CAINFO=${ca_in_sandbox}"
+  )
+
+  if [[ -r "${MITM_CONFDIR}/mitmproxy-ca-cert.pem" ]]; then
+    docker_args+=(-v "${MITM_CONFDIR}/mitmproxy-ca-cert.pem:/etc/dsh-sandbox/mitm-ca.pem:ro")
+  fi
+  if [[ "$DSH_PERSIST_TASK_SESSIONS" == "1" ]]; then
+    docker_args+=(-v "${task_sessions_dir}:/home/node/.dsh/sessions:rw")
+  fi
+
+  # Inject placeholder API keys (same whitelist/exclusion logic as bwrap mode)
+  local -A api_key_var_set=()
+  local v
+  for v in "${DEFAULT_API_KEY_VARS[@]}"; do
+    api_key_var_set["$v"]=1
+  done
+  if [[ -r "$MITM_STATE_FILE" ]]; then
+    while IFS= read -r v; do
+      [[ -n "$v" ]] && api_key_var_set["$v"]=1
+    done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("env_key_names", [])))' "$MITM_STATE_FILE" 2>/dev/null || true)
+  fi
+  local excluded_keys_csv=",${DSH_SANDBOX_EXCLUDE_KEYS:-DEEPSEEK_API_KEY},"
+  for v in "${!api_key_var_set[@]}"; do
+    if [[ "$excluded_keys_csv" == *",${v},"* ]]; then
+      continue
+    fi
+    docker_args+=(-e "${v}=${placeholder}")
+  done
+
+  log_info "Runtime:   Docker (${DSH_DOCKER_IMAGE}, --internal ${DSH_DOCKER_BRIDGE}, icc=false, cap-drop=ALL)"
+  log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
+  log_info "Workspace: ${workspace_dir} -> /workspace"
+  log_info "Proxy:     ${proxy_url} (placeholder: ${placeholder})"
+  append_run_record "start" "$task_id" "$$" "$workspace_dir" "docker:${cname}" "true" "0" "$task_port"
+
+  set +e
+  if [[ ${#extra_cmd[@]} -gt 0 ]]; then
+    local -a tty_flags=(-i)
+    [[ -t 0 ]] && tty_flags+=(-t)
+    docker run "${tty_flags[@]}" "${docker_args[@]}" "$DSH_DOCKER_IMAGE" "${extra_cmd[@]}"
+    local rc=$?
+  else
+    # Run container detached on --internal bridge, start TCP forwarder on host, stream logs & capture auth URL
+    local cid=""
+    cid="$(docker run -d "${docker_args[@]}" "$DSH_DOCKER_IMAGE")"
+    local rc=$?
+    if [[ "$rc" -eq 0 && -n "$cid" ]]; then
+      local cip=""
+      cip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cname" 2>/dev/null || true)"
+      if [[ -n "$cip" ]]; then
+        python3 "$TCP_FORWARDER_PY" "$DSH_WEB_HOST" "$task_port" "$cip" "$task_port" &
+        ACTIVE_FWD_PID="$!"
+        log_info "TCP forwarder ready: ${DSH_WEB_HOST}:${task_port} -> ${cip}:${task_port} (PID ${ACTIVE_FWD_PID})"
+      else
+        log_warn "Could not resolve container IP for ${cname}; Web UI forwarding unavailable."
+      fi
+      docker logs -f "$cname" 2>&1 | \
+        python3 -u -c '
+import os, re, sys
+from pathlib import Path
+
+auth_file = Path(sys.argv[1])
+web_host = sys.argv[2]
+pat = re.compile(r"(https?://)([^/\s:]+)(:[0-9]+[^\s]*(?:\?|&)token=[A-Za-z0-9._-]+)")
+try:
+    for line in sys.stdin:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        m = pat.search(line)
+        if m:
+            url = f"{m.group(1)}{web_host}{m.group(3)}"
+            try:
+                auth_file.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(auth_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(url + "\n")
+            except OSError:
+                pass
+except (KeyboardInterrupt, BrokenPipeError):
+    pass
+' "$ACTIVE_AUTH_URL_FILE" "$DSH_WEB_HOST"
+      rc="${PIPESTATUS[0]}"
+    fi
+  fi
+  set -e
+  (exit "$rc") || true
+  cleanup_docker_sandbox
+  trap - EXIT INT TERM HUP
+  return "$rc"
+}
+
 cmd_start() {
   ensure_dirs
-  require_cmd bwrap
+  if [[ "$DSH_RUNTIME" == "docker" ]]; then
+    require_cmd docker
+  else
+    require_cmd bwrap
+  fi
   require_cmd python3
 
   local task_id=""
@@ -1009,10 +1292,21 @@ cmd_start() {
     fi
   fi
 
-  # Fail-closed check for mandatory iptables proxy enforcement
+  # Fail-closed check for mandatory proxy enforcement
   local -a bwrap_exec=(/usr/bin/bwrap)
   local sandbox_user="${USER:-$(id -un)}"
-  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
+  if [[ "$DSH_RUNTIME" == "docker" ]]; then
+    require_cmd docker
+    if ! docker image inspect "$DSH_DOCKER_IMAGE" >/dev/null 2>&1; then
+      log_err "Docker image '${DSH_DOCKER_IMAGE}' not found. Run 'dsh-sandbox build' first."
+      return 1
+    fi
+    if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]] && ! is_firewall_enforced; then
+      log_err "Mandatory Docker bridge firewall (DSH_DOCKER_IN on ${DSH_DOCKER_BRIDGE}) is NOT active."
+      log_err "Run 'dsh-sandbox setup-firewall' once to enable kernel-enforced proxy isolation."
+      return 1
+    fi
+  elif [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
     if ! is_firewall_enforced; then
       log_err "Mandatory iptables firewall (DSH_ENFORCE_IPTABLES=1) is NOT active for '${DSH_SANDBOX_USER}'."
       log_err "Run 'dsh-sandbox setup-firewall' once to enable kernel-enforced proxy isolation (or set DSH_ENFORCE_IPTABLES=0 to bypass)."
@@ -1055,6 +1349,7 @@ cmd_start() {
         -p "StandardOutput=append:${log_file}" \
         -p "StandardError=append:${log_file}" \
         -p "KillMode=control-group" \
+        -E "DSH_RUNTIME=${DSH_RUNTIME}" \
         -E "DSH_WEB_HOST=${DSH_WEB_HOST}" \
         -E "DSH_ENFORCE_IPTABLES=${DSH_ENFORCE_IPTABLES}" \
         -E "DSH_MITM_PORT=${MITM_PORT}" \
@@ -1064,7 +1359,7 @@ cmd_start() {
         </dev/null >> "$log_file" 2>&1 &
     fi
 
-    log_info "Starting sandbox '${task_id}' in background (port ${task_port}, persistent across menu/SSH exit)..."
+    log_info "Starting sandbox '${task_id}' (${DSH_RUNTIME}) in background (port ${task_port}, persistent across menu/SSH exit)..."
     local i ready=0
     for ((i = 0; i < 40; i++)); do
       if [[ -s "$auth_file" ]]; then
@@ -1077,11 +1372,15 @@ cmd_start() {
     if [[ "$ready" -eq 1 ]]; then
       printf '\n'
       printf '====================================================\n'
-      printf '  Sandbox "%s" 已在后台常驻启动!\n' "$task_id"
+      printf '  Sandbox "%s" 已在后台常驻启动! (%s)\n' "$task_id" "$DSH_RUNTIME"
       printf '====================================================\n'
       printf '  认证访问:  %s\n' "$(cat "$auth_file")"
       printf '  工作空间:  %s -> /workspace\n' "$workspace_dir"
-      printf '  防火墙:    iptables ENFORCED (%s -> 127.0.0.1:%s)\n' "$DSH_SANDBOX_USER" "$MITM_PORT"
+      if [[ "$DSH_RUNTIME" == "docker" ]]; then
+        printf '  隔离模式:  Docker --internal (%s, icc=false) -> %s:%s\n' "$DSH_DOCKER_BRIDGE" "$MITM_HOST" "$MITM_PORT"
+      else
+        printf '  防火墙:    iptables ENFORCED (%s -> %s:%s)\n' "$DSH_SANDBOX_USER" "$MITM_HOST" "$MITM_PORT"
+      fi
       printf '  查看日志:  dsh-sandbox logs %s\n' "$task_id"
       printf '  停止沙箱:  dsh-sandbox stop %s\n' "$task_id"
       printf '====================================================\n'
@@ -1091,6 +1390,11 @@ cmd_start() {
       tail -n 20 "$log_file" >&2 || true
       return 1
     fi
+  fi
+
+  if [[ "$DSH_RUNTIME" == "docker" ]]; then
+    run_docker_sandbox "$task_id" "$task_port" "$workspace_dir" "${extra_cmd[@]}"
+    return $?
   fi
 
   # Ephemeral writable .dsh copy destroyed automatically on exit
@@ -1963,7 +2267,8 @@ Subcommands:
   delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop daemon, free pinned port & remove workspace)
   auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
   config [show|edit|path]                           View or edit unified config file (~/.dsh-sandbox/sandbox.env)
-  setup-firewall                                    Configure dedicated dshbox user + reboot-persistent iptables mandatory proxy rules
+  build                                             Build or rebuild the isolated Docker sandbox image (dsh-sandbox:latest)
+  setup-firewall                                    Configure reboot-persistent iptables mandatory proxy rules (Docker br-dshbox + dshbox)
   sync                                              Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
   status                                            Show mitmproxy status, firewall guard, workspaces, pinned ports, runs, and audit
   stop-mitm                                         Stop mitmproxy and wipe in-memory API keys
@@ -2013,6 +2318,9 @@ main() {
       ;;
     config)
       cmd_config "$@"
+      ;;
+    build)
+      cmd_build "$@"
       ;;
     setup-firewall)
       cmd_setup_firewall "$@"
