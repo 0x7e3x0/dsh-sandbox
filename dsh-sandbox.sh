@@ -1111,7 +1111,11 @@ cmd_start() {
     fi
   done < <(env)
 
+  local excluded_keys_csv=",${DSH_SANDBOX_EXCLUDE_KEYS:-DEEPSEEK_API_KEY},"
   for v in "${!api_key_var_set[@]}"; do
+    if [[ "$excluded_keys_csv" == *",${v},"* ]]; then
+      continue
+    fi
     bwrap_args+=(--setenv "$v" "$placeholder")
   done
 

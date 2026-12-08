@@ -346,6 +346,13 @@ class SecretCollector:
         self.files_sanitized: int = 0
         self.replacements: int = 0
 
+        raw_excluded_keys = os.environ.get("DSH_SANDBOX_EXCLUDE_KEYS", "DEEPSEEK_API_KEY")
+        self.excluded_key_names: set[str] = {
+            k.strip().upper() for k in re.split(r"[,:\s]+", raw_excluded_keys) if k.strip()
+        }
+        if "DEEPSEEK_API_KEY" in self.excluded_key_names:
+            self.allowed_hosts.discard("api.deepseek.com")
+
         extra_hosts = os.environ.get("DSH_EXTRA_ALLOWED_HOSTS", "")
         for item in re.split(r"[,:\s]+", extra_hosts):
             h = extract_host(item) or item.strip().lower().rstrip(".")
@@ -393,6 +400,8 @@ class SecretCollector:
                     self.register_host(h)
 
         for k, v in os.environ.items():
+            if k.upper() in self.excluded_key_names:
+                continue
             if not (k in ENV_PROVIDER_HOST_MAP or ENV_KEY_NAME_RE.match(k)):
                 continue
             if not is_real_secret(v):
@@ -423,15 +432,20 @@ class SecretCollector:
                     local_key_refs.append(v.strip())
 
             for ref in local_key_refs:
+                if ref.strip().upper() in self.excluded_key_names:
+                    continue
                 for lh in local_hosts:
                     self.register_env_ref_host(ref, lh)
 
             new_dict: dict[Any, Any] = {}
             for k, v in obj.items():
                 k_str = str(k)
-                # Drop host browser-session grant & host IM bot credentials so the sandbox
-                # generates its own browser auth secret and uses independent ~/.dsh-sandbox/integrations.
-                if k_str.endswith("/browser-session") or k_str.startswith(("DSH_FEISHU_", "DSH_WEIXIN_")):
+                # Drop host browser-session grant, host IM bot credentials, and explicitly excluded keys (e.g. DEEPSEEK_API_KEY).
+                if (
+                    k_str.endswith("/browser-session")
+                    or k_str.startswith(("DSH_FEISHU_", "DSH_WEIXIN_"))
+                    or k_str.upper() in self.excluded_key_names
+                ):
                     changed = True
                     continue
                 next_hint = f"{context_hint} {k_str}".strip()
@@ -463,6 +477,9 @@ class SecretCollector:
 
     def to_payload(self) -> dict[str, Any]:
         self.resolve_named_bindings()
+        if "DEEPSEEK_API_KEY" in self.excluded_key_names:
+            self.host_keys.pop("api.deepseek.com", None)
+            self.allowed_hosts.discard("api.deepseek.com")
         return {
             "host_keys": self.host_keys,
             "default_key": self.default_key or "",
@@ -828,8 +845,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def disable_sandbox_plugins_in_cordis(base_dir: Path) -> None:
-    """Optionally disable plugins listed in DSH_SANDBOX_DISABLE_PLUGINS ONLY in base.dsh."""
-    raw_list = os.environ.get("DSH_SANDBOX_DISABLE_PLUGINS", "")
+    """Disable plugins listed in DSH_SANDBOX_DISABLE_PLUGINS ONLY in base.dsh (default: deepseek-official)."""
+    raw_list = os.environ.get("DSH_SANDBOX_DISABLE_PLUGINS", "llm-deepseek,llm-deepseek-account")
     plugin_ids = [p.strip() for p in re.split(r"[,:\s]+", raw_list) if p.strip()]
     if not plugin_ids or yaml is None:
         return
