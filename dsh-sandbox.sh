@@ -48,6 +48,11 @@ fi
 DSH_PORT_START="${DSH_PORT_START:-19100}"
 DSH_PORT_END="${DSH_PORT_END:-19199}"
 
+# Mandatory iptables proxy enforcement (fail-closed by default)
+DSH_ENFORCE_IPTABLES="${DSH_ENFORCE_IPTABLES:-1}"
+DSH_SANDBOX_USER="${DSH_SANDBOX_USER:-dshbox}"
+DSH_IPTABLES_CHAIN="DSH_SANDBOX_OUT"
+
 # Common model API key env var names to populate with placeholders inside sandbox
 DEFAULT_API_KEY_VARS=(
   OPENAI_API_KEY
@@ -82,7 +87,10 @@ DEFAULT_API_KEY_VARS=(
 
 ensure_dirs() {
   mkdir -p "$SANDBOX_ROOT" "$RUNS_DIR" "$STATE_DIR" "$LOGS_DIR" "$CERTS_DIR"
-  chmod 700 "$SANDBOX_ROOT" "$STATE_DIR" "$LOGS_DIR" "$CERTS_DIR" 2>/dev/null || true
+  chmod 700 "$STATE_DIR" "$LOGS_DIR" 2>/dev/null || true
+  if [[ "$DSH_ENFORCE_IPTABLES" != "1" ]] || ! id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
+    chmod 700 "$SANDBOX_ROOT" "$CERTS_DIR" 2>/dev/null || true
+  fi
 }
 
 utc_now() {
@@ -122,6 +130,134 @@ is_mitm_running() {
     return 0
   fi
   return 1
+}
+
+is_firewall_enforced() {
+  id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1 || return 1
+  sudo -n /usr/sbin/iptables -C OUTPUT -m owner --uid-owner "$DSH_SANDBOX_USER" -j "$DSH_IPTABLES_CHAIN" >/dev/null 2>&1
+}
+
+cmd_setup_firewall() {
+  ensure_dirs
+  require_cmd sudo
+  require_cmd setfacl
+
+  local caller_user="${USER:-$(id -un)}"
+  local fw_script="/usr/local/sbin/dsh-sandbox-firewall"
+  local fw_service="/etc/systemd/system/dsh-sandbox-firewall.service"
+  local sudoers_file="/etc/sudoers.d/dsh-sandbox"
+
+  log_info "Configuring mandatory iptables proxy hardening for sandbox user '${DSH_SANDBOX_USER}' (proxy ${MITM_HOST}:${MITM_PORT})..."
+
+  # 1. Create dedicated low-privilege sandbox user if missing
+  if ! id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
+    sudo useradd --system --no-create-home --shell /usr/sbin/nologin "$DSH_SANDBOX_USER"
+    log_info "Created dedicated sandbox user: ${DSH_SANDBOX_USER}"
+  else
+    log_info "Dedicated sandbox user '${DSH_SANDBOX_USER}' already exists."
+  fi
+
+  # 2. Install idempotent IPv4 + IPv6 firewall helper script
+  sudo tee "$fw_script" >/dev/null <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+SANDBOX_USER="${DSH_SANDBOX_USER}"
+MITM_HOST="${MITM_HOST}"
+MITM_PORT="${MITM_PORT}"
+CHAIN="${DSH_IPTABLES_CHAIN}"
+
+# IPv4: force ALL outbound traffic from SANDBOX_USER through MITM_HOST:MITM_PORT
+/usr/sbin/iptables -N "\$CHAIN" 2>/dev/null || /usr/sbin/iptables -F "\$CHAIN"
+/usr/sbin/iptables -C OUTPUT -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN" 2>/dev/null \
+  || /usr/sbin/iptables -I OUTPUT 1 -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN"
+/usr/sbin/iptables -A "\$CHAIN" -d "\${MITM_HOST}/32" -p tcp --dport "\$MITM_PORT" -j ACCEPT
+/usr/sbin/iptables -A "\$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+/usr/sbin/iptables -A "\$CHAIN" -j REJECT --reject-with icmp-port-unreachable
+
+# IPv6: block all direct outbound traffic from SANDBOX_USER (no proxy bypass over IPv6)
+if [[ -x /usr/sbin/ip6tables ]]; then
+  /usr/sbin/ip6tables -N "\$CHAIN" 2>/dev/null || /usr/sbin/ip6tables -F "\$CHAIN"
+  /usr/sbin/ip6tables -C OUTPUT -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN" 2>/dev/null \
+    || /usr/sbin/ip6tables -I OUTPUT 1 -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN"
+  /usr/sbin/ip6tables -A "\$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  /usr/sbin/ip6tables -A "\$CHAIN" -j REJECT --reject-with icmp6-port-unreachable
+fi
+EOF
+  sudo chmod 755 "$fw_script"
+  sudo "$fw_script"
+  log_info "Applied IPv4 + IPv6 iptables rules (chain ${DSH_IPTABLES_CHAIN})."
+
+  # 3. Persist firewall across reboots via systemd oneshot service
+  sudo tee "$fw_service" >/dev/null <<EOF
+[Unit]
+Description=dsh-sandbox mandatory iptables proxy enforcement (${DSH_SANDBOX_USER})
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=${fw_script}
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now dsh-sandbox-firewall.service >/dev/null
+  log_info "Enabled reboot-persistent systemd service: dsh-sandbox-firewall.service"
+
+  # 4. Scoped sudoers rule: allow caller to run ONLY bwrap as dshbox and check firewall status
+  local tmp_sudoers
+  tmp_sudoers="$(mktemp)"
+  cat > "$tmp_sudoers" <<EOF
+# Managed by dsh-sandbox setup-firewall
+${caller_user} ALL=(${DSH_SANDBOX_USER}) NOPASSWD: /usr/bin/bwrap
+${caller_user} ALL=(root) NOPASSWD: /usr/sbin/iptables -C OUTPUT -m owner --uid-owner ${DSH_SANDBOX_USER} -j ${DSH_IPTABLES_CHAIN}
+EOF
+  sudo install -m 440 -o root -g root "$tmp_sudoers" "$sudoers_file"
+  rm -f "$tmp_sudoers"
+  sudo visudo -cf "$sudoers_file" >/dev/null
+  log_info "Installed scoped sudoers rule at ${sudoers_file}."
+
+  # 5. Grant minimal traverse/read-only ACLs so dshbox can run dsh WITHOUT exposing ~/.ssh or ~/.dsh secrets
+  setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$HOME"
+  setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$SANDBOX_ROOT"
+  setfacl -m "u:${DSH_SANDBOX_USER}:rx" "$CERTS_DIR" "$RUNS_DIR"
+  [[ -r "$CA_BUNDLE_FILE" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:r" "$CA_BUNDLE_FILE"
+
+  # Read-only runtime binaries/libs under ~/.local
+  if [[ -d "${HOME}/.local" ]]; then
+    setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/.local"
+    [[ -d "${HOME}/.local/bin" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/bin"
+    [[ -d "${HOME}/.local/lib" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/.local/lib"
+    [[ -d "${HOME}/.local/lib/node_modules" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/lib/node_modules"
+  fi
+
+  # Auto-detected node runtime prefix (e.g. ~/.hermes/node) — traverse parent only, read-only on node dir
+  if command -v node >/dev/null 2>&1; then
+    local node_real node_bin node_prefix node_parent
+    node_real="$(readlink -f "$(command -v node)" 2>/dev/null || true)"
+    node_bin="$(dirname "$node_real")"
+    node_prefix="$(dirname "$node_bin")"
+    if [[ "$node_prefix" == "${HOME}/"* && "$node_prefix" != "${HOME}/.local" ]]; then
+      node_parent="$(dirname "$node_prefix")"
+      while [[ "$node_parent" != "$HOME" && "$node_parent" != "/" ]]; do
+        setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$node_parent" 2>/dev/null || true
+        node_parent="$(dirname "$node_parent")"
+      done
+      setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "$node_prefix" 2>/dev/null || true
+    fi
+  fi
+
+  # Traverse-only on ~/.dsh path to heavy immutable read-only overlays (NEVER grants read on ~/.dsh/.credentials.yaml)
+  if [[ -d "$DSH_SOURCE_DIR" ]]; then
+    setfacl -m "u:${DSH_SANDBOX_USER}:--x" "$DSH_SOURCE_DIR"
+    [[ -d "${DSH_SOURCE_DIR}/profiles" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${DSH_SOURCE_DIR}/profiles"
+    [[ -d "${DSH_SOURCE_DIR}/profiles/web" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${DSH_SOURCE_DIR}/profiles/web"
+    [[ -d "${DSH_SOURCE_DIR}/profiles/web/node_modules" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${DSH_SOURCE_DIR}/profiles/web/node_modules"
+    [[ -d "${DSH_SOURCE_DIR}/electron" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${DSH_SOURCE_DIR}/electron"
+  fi
+
+  log_info "Firewall hardening complete! Sandbox user '${DSH_SANDBOX_USER}' can ONLY connect outbound to ${MITM_HOST}:${MITM_PORT}."
 }
 
 build_ca_bundle() {
@@ -511,6 +647,23 @@ cmd_start() {
   local workspace_dir="${RUNS_DIR}/${task_id}/workspace"
   mkdir -p "$workspace_dir"
 
+  # Fail-closed check for mandatory iptables proxy enforcement
+  local -a bwrap_exec=(/usr/bin/bwrap)
+  local sandbox_user="${USER:-$(id -un)}"
+  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
+    if ! is_firewall_enforced; then
+      log_err "Mandatory iptables firewall (DSH_ENFORCE_IPTABLES=1) is NOT active for '${DSH_SANDBOX_USER}'."
+      log_err "Run 'dsh-sandbox setup-firewall' once to enable kernel-enforced proxy isolation (or set DSH_ENFORCE_IPTABLES=0 to bypass)."
+      return 1
+    fi
+    if ! sudo -n -u "$DSH_SANDBOX_USER" /usr/bin/bwrap --version >/dev/null 2>&1; then
+      log_err "Cannot execute /usr/bin/bwrap as '${DSH_SANDBOX_USER}' via sudo -n. Run 'dsh-sandbox setup-firewall' to repair sudoers."
+      return 1
+    fi
+    bwrap_exec=(sudo -n -u "$DSH_SANDBOX_USER" /usr/bin/bwrap)
+    sandbox_user="$DSH_SANDBOX_USER"
+  fi
+
   # Pin or reuse fixed port from [DSH_PORT_START..DSH_PORT_END] (default 19100-19199)
   local task_port
   task_port="$(allocate_or_get_task_port "$task_id" "$requested_port")"
@@ -543,6 +696,15 @@ cmd_start() {
     cp -a "${BASE_DSH_DIR}/." "$EPHEMERAL_DSH/" 2>/dev/null || true
   fi
   python3 "$SANITIZE_PY" --apply-task-id "$EPHEMERAL_DSH" "$task_id"
+
+  # Grant per-task RW ACLs to dedicated sandbox user (while caller keeps full cleanup rights)
+  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
+    local caller_user="${USER:-$(id -un)}"
+    setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${RUNS_DIR}/${task_id}"
+    setfacl -m "u:${DSH_SANDBOX_USER}:rwx,d:u:${DSH_SANDBOX_USER}:rwx,d:u:${caller_user}:rwx" "$workspace_dir"
+    setfacl -R -m "u:${DSH_SANDBOX_USER}:rwX" "$EPHEMERAL_DSH"
+    setfacl -R -d -m "u:${DSH_SANDBOX_USER}:rwX,u:${caller_user}:rwX" "$EPHEMERAL_DSH"
+  fi
 
   local placeholder="sk-sandbox-${task_id}"
   local proxy_url="http://${MITM_HOST}:${MITM_PORT}"
@@ -647,8 +809,8 @@ cmd_start() {
   bwrap_args+=(
     --clearenv
     --setenv HOME "$HOME"
-    --setenv USER "${USER:-$(id -un)}"
-    --setenv LOGNAME "${LOGNAME:-${USER:-$(id -un)}}"
+    --setenv USER "$sandbox_user"
+    --setenv LOGNAME "$sandbox_user"
     --setenv TERM "${TERM:-xterm-256color}"
     --setenv LANG "${LANG:-C.UTF-8}"
     --setenv PATH "${PATH:-/usr/local/bin:/usr/bin:/bin}"
@@ -707,6 +869,24 @@ cmd_start() {
     target_cmd=("/bin/bash" "-i")
   fi
 
+  # When running as dedicated dshbox user, ensure ephemeral .credentials.yaml is
+  # owned by dshbox with strict mode 0600 (no ACL mask) so dsh-credentials-local accepts it.
+  local -a exec_cmd=("${target_cmd[@]}")
+  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
+    exec_cmd=(
+      /bin/bash -c
+      'if [ -f "$HOME/.dsh/.credentials.yaml" ]; then
+         umask 077
+         cp "$HOME/.dsh/.credentials.yaml" "$HOME/.dsh/.credentials.yaml.box"
+         setfacl -b "$HOME/.dsh/.credentials.yaml.box" 2>/dev/null || true
+         chmod 600 "$HOME/.dsh/.credentials.yaml.box"
+         mv -f "$HOME/.dsh/.credentials.yaml.box" "$HOME/.dsh/.credentials.yaml"
+       fi
+       exec "$@"'
+      _ "${target_cmd[@]}"
+    )
+  fi
+
   # Check if systemd-run --user --scope is available for 4C8G cgroup limits
   local -a runner_prefix=()
   if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -- true >/dev/null 2>&1; then
@@ -726,6 +906,11 @@ cmd_start() {
     log_warn "systemd-run --user --scope unavailable; gracefully falling back to direct bwrap."
   fi
 
+  if [[ "$DSH_ENFORCE_IPTABLES" == "1" ]]; then
+    log_info "Firewall:  ENFORCED (iptables uid=${DSH_SANDBOX_USER} -> ONLY ${MITM_HOST}:${MITM_PORT})"
+  else
+    log_warn "Firewall:  BYPASSED (DSH_ENFORCE_IPTABLES=0)"
+  fi
   log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
   log_info "Auth URL:  query anytime with: dsh-sandbox auth ${task_id}"
   log_info "Workspace: ${workspace_dir} -> /workspace"
@@ -740,7 +925,7 @@ cmd_start() {
   set +e
   if [[ "$capture_auth" -eq 1 ]]; then
     # Stream dsh web output live while capturing its per-process ?token=... auth URL
-    "${runner_prefix[@]}" bwrap "${bwrap_args[@]}" -- "${target_cmd[@]}" 2>&1 | \
+    "${runner_prefix[@]}" "${bwrap_exec[@]}" "${bwrap_args[@]}" -- "${exec_cmd[@]}" 2>&1 | \
       python3 -u -c '
 import os, re, sys
 from pathlib import Path
@@ -763,7 +948,7 @@ for line in sys.stdin:
 ' "$ACTIVE_AUTH_URL_FILE"
     local rc="${PIPESTATUS[0]}"
   else
-    "${runner_prefix[@]}" bwrap "${bwrap_args[@]}" -- "${target_cmd[@]}"
+    "${runner_prefix[@]}" "${bwrap_exec[@]}" "${bwrap_args[@]}" -- "${exec_cmd[@]}"
     local rc=$?
   fi
   set -e
@@ -775,7 +960,13 @@ for line in sys.stdin:
 
 cmd_status() {
   ensure_dirs
-  python3 - "$MITM_STATE_FILE" "$MITM_PID_FILE" "$RUNS_DIR" "$RUNS_LOG_FILE" "$AUDIT_LOG_FILE" "$DSH_WEB_HOST" "$DSH_PORT_START" "$DSH_PORT_END" <<'PYEOF'
+  local fw_state="NOT CONFIGURED"
+  if [[ "$DSH_ENFORCE_IPTABLES" != "1" ]]; then
+    fw_state="BYPASSED (DSH_ENFORCE_IPTABLES=0)"
+  elif is_firewall_enforced; then
+    fw_state="ENFORCED (uid=${DSH_SANDBOX_USER} -> ONLY ${MITM_HOST}:${MITM_PORT})"
+  fi
+  python3 - "$MITM_STATE_FILE" "$MITM_PID_FILE" "$RUNS_DIR" "$RUNS_LOG_FILE" "$AUDIT_LOG_FILE" "$DSH_WEB_HOST" "$DSH_PORT_START" "$DSH_PORT_END" "$fw_state" <<'PYEOF'
 import json, os, socket, sys
 from pathlib import Path
 
@@ -787,6 +978,7 @@ audit_log_path = Path(sys.argv[5])
 web_host = sys.argv[6]
 port_start = sys.argv[7]
 port_end = sys.argv[8]
+fw_state = sys.argv[9]
 
 def port_listening(host: str, port: int) -> bool:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -831,6 +1023,7 @@ print(f"    Keys in memory:  {state.get('keys_count', 0) if running else 0}")
 print(f"    Whitelisted:     {state.get('allowed_hosts_count', 0)} host(s)")
 print(f"    Last sync:       {state.get('synced_at', '-')}")
 print(f"    Sandbox Ports:   {web_host}:{port_start}-{port_end} (pinned per task)")
+print(f"    iptables Guard:  {fw_state}")
 
 # 2. Persistent workspaces & pinned ports
 print(f"\n[2] Saved Workspaces ({runs_dir}):")
@@ -1083,10 +1276,11 @@ Usage: dsh-sandbox.sh <subcommand> [args...]
 
 Subcommands:
   menu                                     Interactive startup selection menu
-  start [task_id] [--port N] [-- cmd...]   Start an isolated dsh sandbox (pinned port in 19100-19199)
+  start [task_id] [--port N] [-- cmd...]   Start an isolated dsh sandbox (pinned port in 19100-19199, iptables enforced)
   auth [task_id|normal]                    Show dsh web ?token=... authentication URLs (normal & sandboxes)
+  setup-firewall                           Configure dedicated dshbox user + reboot-persistent iptables mandatory proxy rules
   sync                                     Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
-  status                                   Show mitmproxy status, workspaces, pinned ports, runs, and audit
+  status                                   Show mitmproxy status, firewall guard, workspaces, pinned ports, runs, and audit
   stop-mitm                                Stop mitmproxy and wipe in-memory API keys
   shell-hook                               Print ~/.bashrc / ~/.zshrc startup hook snippet
 
@@ -1119,6 +1313,9 @@ main() {
       ;;
     auth)
       cmd_auth "$@"
+      ;;
+    setup-firewall)
+      cmd_setup_firewall "$@"
       ;;
     sync)
       cmd_sync "$@"

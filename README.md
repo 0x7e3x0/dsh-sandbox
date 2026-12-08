@@ -117,9 +117,23 @@ chmod +x dsh-sandbox/dsh-sandbox.sh dsh-sandbox/sanitize_dsh.py dsh-sandbox/inje
 
 ---
 
-## 四、可选加固：`iptables -m owner --uid-owner` 强制流量过代理
+## 四、默认强制加固：`iptables -m owner --uid-owner` 强制流量过代理
 
-默认情况下，沙箱通过 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 将流量引导至 `127.0.0.1:18080`。如果担心沙箱内的某些恶意二进制或脚本**主动忽略代理环境变量**直接对外发包，建议为安全测试创建独立低权用户（例如 `dshbox`），并用 `iptables` 禁止该用户直连公网，仅允许访问本地 `mitmproxy` 端口：
+`dsh-sandbox.sh` 默认开启 **Fail-Closed 强制代理防火墙**（`DSH_ENFORCE_IPTABLES=1`）：沙箱进程以独立低权用户 `dshbox` 运行，`mitmproxy` 继续以日常用户运行在 `127.0.0.1:18080`。一键初始化并持久化开机生效：
+
+```bash
+./dsh-sandbox/dsh-sandbox.sh setup-firewall
+```
+
+该命令会自动完成：
+1. 创建无登录权限的专用低权用户 `dshbox`。
+2. 写入 `/usr/local/sbin/dsh-sandbox-firewall` 与开机自启服务 `dsh-sandbox-firewall.service`，为 `dshbox` 启用 IPv4 + IPv6 强制出站隔离（`DSH_SANDBOX_OUT` 链）：
+   - 仅放行发往 `127.0.0.1:18080` 的 TCP 连接与 `ESTABLISHED,RELATED` 回包（保证浏览器可正常访问沙箱 `dsh web` 的 `19100–19199` 端口）。
+   - **REJECT 其余所有 IPv4/IPv6 直连出站流量**（含忽略 `HTTP_PROXY` 的直连 80/443/DNS/UDP/ICMP）。
+3. 配置最小化 `/etc/sudoers.d/dsh-sandbox` 与只读/穿越 ACL（不暴露 `~/.ssh` 或 `~/.dsh/.credentials.yaml`）。
+4. 每次 `start` 前自动校验 `iptables` 规则存活，规则缺失时拒绝启动（Fail-Closed）。
+
+手动规则参考与排查命令：
 
 ```bash
 # 假设 mitmproxy 由日常用户 raoul 运行在 127.0.0.1:18080，
