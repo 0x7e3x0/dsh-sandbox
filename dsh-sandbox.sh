@@ -378,9 +378,9 @@ EOF
     [[ -d "${HOME}/.local/bin" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/bin"
     [[ -d "${HOME}/.local/lib" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/.local/lib"
     [[ -d "${HOME}/.local/lib/node_modules" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/lib/node_modules"
+    # Never expose host ego-lite-linux browser profile to dshbox
     if [[ -d "${HOME}/.local/share/ego-lite-linux" ]]; then
-      setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/.local/share"
-      setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/share/ego-lite-linux"
+      setfacl -R -x "u:${DSH_SANDBOX_USER}" "${HOME}/.local/share/ego-lite-linux" 2>/dev/null || true
     fi
   fi
 
@@ -1200,6 +1200,11 @@ cmd_start() {
     bwrap_args+=(--ro-bind-try "$tc" "$tc")
   done
 
+  # Isolate host Agent Browser profile (~/.local/share/ego-lite-linux) with a fresh writable tmpfs
+  if [[ -d "${HOME}/.local/share/ego-lite-linux" ]]; then
+    bwrap_args+=(--tmpfs "${HOME}/.local/share/ego-lite-linux")
+  fi
+
   # Auto-detect patched dsh binary (prefer DSH_BIN -> ~/workplace/dsh -> PATH) & node runtime
   local dsh_bin=""
   if [[ -n "${DSH_BIN:-}" && -x "${DSH_BIN}" ]]; then
@@ -1292,6 +1297,7 @@ cmd_start() {
     --setenv DSH_SANDBOX_PORT "$task_port"
     --setenv EGO_LOGIN_EXTENSION_PORT "$ego_bridge_port"
     --setenv EGO_LINUX_STATE_DIR "/tmp/ego-state"
+    --setenv XDG_DATA_HOME "/tmp/xdg-data"
     --setenv XDG_STATE_HOME "/tmp/xdg-state"
     --setenv XDG_CACHE_HOME "/tmp/xdg-cache"
     --setenv XDG_CONFIG_HOME "/tmp/xdg-config"
