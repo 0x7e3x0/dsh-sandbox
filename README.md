@@ -72,12 +72,21 @@ dsh-sandbox sync
 dsh-sandbox start demo
 ```
 
-### 串联上游抓包工具（如 Caido / Burp）
-在 `~/.dsh-sandbox/sandbox.env` 中设置后执行 `dsh-sandbox sync` 即可：
-```bash
-DSH_MITM_UPSTREAM="http://127.0.0.1:18082"
-DSH_MITM_UPSTREAM_INSECURE="1"
-```
+### 串联 Caido 抓包与公网 SOCKS5 翻墙出站
+- **一键安装并启用 Caido**：
+  ```bash
+  dsh-sandbox caido install   # 下载 caido-cli 并配置 systemd 常驻服务 (Proxy 18082 / UI 18083)
+  dsh-sandbox caido enable    # 自动串联 mitmproxy -> Caido 并重载
+  dsh-sandbox caido status    # 查看 Caido 状态、Web UI 地址与 SOCKS5 配置指引
+  ```
+- **加 SOCKS5 公网出站代理（翻墙）**：
+  - **使用 Caido 时**：在 Caido Web UI -> `Settings -> Network -> Upstream Proxies -> SOCKS` 中添加 SOCKS5 代理，链路为 `沙箱 -> mitmproxy -> Caido -> SOCKS5 -> 公网`。
+  - **不经 Caido 时**：在 `dsh-sandbox config edit` 中直接设置：
+    ```bash
+    DSH_MITM_UPSTREAM="socks5://192.168.123.201:1082"
+    # 也支持带认证：socks5://user:pass@host:port
+    ```
+    执行 `dsh-sandbox sync` 后会自动拉起内置 HTTP-to-SOCKS5 桥接器（`docker/socks5_bridge.py`）并串联 `mitmproxy`。
 
 ---
 
@@ -90,6 +99,7 @@ DSH_MITM_UPSTREAM_INSECURE="1"
 | `dsh-sandbox build [--version <ver>]` | 构建/重建 `dsh-sandbox:latest` 镜像（可指定 `dsh` 版本） |
 | `dsh-sandbox setup-firewall` | 配置 `br-dshbox` -> 宿主机 `DSH_DOCKER_IN` / `DSH_DOCKER_IN6` 防火墙（重启持久化） |
 | `dsh-sandbox config [show\|edit\|path]` | 查看或编辑 `~/.dsh-sandbox/sandbox.env`（自动脱敏展示密钥） |
+| `dsh-sandbox caido <install\|enable\|disable\|start\|stop\|restart\|status>` | 一键安装/启停/串联 Caido 抓包服务与查看 SOCKS5 指引 |
 | `dsh-sandbox sync` | 只读同步配置并重载 `mitmproxy` 与 `llm_gateway` 内存密钥 |
 | `dsh-sandbox start <task> [--port N] [--fg] [-- cmd]` | 启动后台常驻沙箱（或前台执行自定义命令） |
 | `dsh-sandbox shell\|exec <task> [-- cmd]` | 一键进入运行中沙箱的交互式终端（或执行单条命令） |

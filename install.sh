@@ -69,7 +69,8 @@ chmod +x \
   "${SCRIPT_DIR}/inject_key.py" \
   "${SCRIPT_DIR}/llm_gateway.py" \
   "${SCRIPT_DIR}/docker/entrypoint.sh" \
-  "${SCRIPT_DIR}/docker/tcp_forwarder.py"
+  "${SCRIPT_DIR}/docker/tcp_forwarder.py" \
+  "${SCRIPT_DIR}/docker/socks5_bridge.py"
 
 mkdir -p "${HOME}/.local/bin"
 ln -sf "${SCRIPT_DIR}/dsh-sandbox.sh" "${HOME}/.local/bin/dsh-sandbox"

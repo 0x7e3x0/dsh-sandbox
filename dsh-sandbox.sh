@@ -64,10 +64,17 @@ DSH_DOCKER_SUBNET="${DSH_DOCKER_SUBNET:-172.30.200.0/24}"
 DSH_DOCKER_GATEWAY="${DSH_DOCKER_GATEWAY:-172.30.200.1}"
 DSH_DOCKER_SHM_SIZE="${DSH_DOCKER_SHM_SIZE:-512m}"
 TCP_FORWARDER_PY="${SCRIPT_DIR}/docker/tcp_forwarder.py"
+SOCKS5_BRIDGE_PY="${SCRIPT_DIR}/docker/socks5_bridge.py"
+SOCKS5_BRIDGE_PORT="${DSH_SOCKS5_BRIDGE_PORT:-18084}"
+SOCKS5_BRIDGE_PID_FILE="${STATE_DIR}/socks5-bridge.pid"
+SOCKS5_BRIDGE_LOG_FILE="${LOGS_DIR}/socks5-bridge.log"
 LLM_GW_PY="${SCRIPT_DIR}/llm_gateway.py"
 DSH_LLM_GW_PORT="${DSH_LLM_GW_PORT:-18090}"
 LLM_GW_PID_FILE="${STATE_DIR}/llm-gw.pid"
 LLM_GW_LOG_FILE="${LOGS_DIR}/llm-gateway.log"
+DSH_CAIDO_PROXY_PORT="${DSH_CAIDO_PROXY_PORT:-18082}"
+DSH_CAIDO_UI_PORT="${DSH_CAIDO_UI_PORT:-18083}"
+DSH_CAIDO_VERSION="${DSH_CAIDO_VERSION:-0.60.0}"
 
 MITM_HOST="${DSH_MITM_HOST:-${DSH_DOCKER_GATEWAY}}"
 if [[ "$MITM_HOST" == "127.0.0.1" ]]; then
@@ -104,6 +111,7 @@ fi
 DSH_PORT_START="${DSH_PORT_START:-19100}"
 DSH_PORT_END="${DSH_PORT_END:-19199}"
 MITM_WEB_HOST="${DSH_MITM_WEB_HOST:-${DSH_WEB_HOST}}"
+DSH_CAIDO_UI_HOST="${DSH_CAIDO_UI_HOST:-${DSH_WEB_HOST}}"
 
 # Mandatory Docker bridge host-INPUT firewall enforcement (fail-closed by default)
 DSH_ENFORCE_IPTABLES="${DSH_ENFORCE_IPTABLES:-1}"
@@ -569,7 +577,25 @@ cmd_stop_mitm() {
 
   rm -f "$MITM_PID_FILE" "${STATE_DIR}/mitm-web-url"
   stop_llm_gateway
+  stop_socks5_bridge
   write_mitm_state "stopped" "" "$(utc_now)" "0" "0" "0" "[]"
+}
+
+stop_socks5_bridge() {
+  if [[ -f "$SOCKS5_BRIDGE_PID_FILE" ]]; then
+    local spid
+    spid="$(cat "$SOCKS5_BRIDGE_PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$spid" && "$spid" =~ ^[0-9]+$ ]] && kill -0 "$spid" 2>/dev/null; then
+      kill -TERM "$spid" 2>/dev/null || true
+      local i
+      for ((i = 0; i < 15; i++)); do
+        kill -0 "$spid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -0 "$spid" 2>/dev/null && kill -KILL "$spid" 2>/dev/null || true
+    fi
+    rm -f "$SOCKS5_BRIDGE_PID_FILE"
+  fi
 }
 
 stop_llm_gateway() {
@@ -695,10 +721,24 @@ print(json.dumps(d.get("ro_overlay_dirs", [])))
   fi
 
   mkdir -p "$MITM_CONFDIR"
+  stop_socks5_bridge
   local mitm_bin="mitmdump"
   local -a mitm_extra_args=()
-  if [[ -n "$MITM_UPSTREAM" ]]; then
-    mitm_extra_args+=(--mode "upstream:${MITM_UPSTREAM}")
+  local effective_upstream="$MITM_UPSTREAM"
+  if [[ "$MITM_UPSTREAM" == socks5://* || "$MITM_UPSTREAM" == socks5h://* ]]; then
+    if [[ ! -r "$SOCKS5_BRIDGE_PY" ]]; then
+      log_err "SOCKS5 bridge script not found at ${SOCKS5_BRIDGE_PY}."
+      return 1
+    fi
+    PYTHONUNBUFFERED=1 nohup python3 "$SOCKS5_BRIDGE_PY" "127.0.0.1" "$SOCKS5_BRIDGE_PORT" "$MITM_UPSTREAM" \
+      >> "$SOCKS5_BRIDGE_LOG_FILE" 2>&1 &
+    echo "$!" > "$SOCKS5_BRIDGE_PID_FILE"
+    sleep 0.3
+    effective_upstream="http://127.0.0.1:${SOCKS5_BRIDGE_PORT}"
+    log_info "Started HTTP-to-SOCKS5 bridge on ${effective_upstream} -> ${MITM_UPSTREAM} (PID $(cat "$SOCKS5_BRIDGE_PID_FILE"))"
+  fi
+  if [[ -n "$effective_upstream" ]]; then
+    mitm_extra_args+=(--mode "upstream:${effective_upstream}")
     if [[ "$MITM_UPSTREAM_INSECURE" == "1" ]]; then
       mitm_extra_args+=(--ssl-insecure)
     fi
@@ -1717,6 +1757,105 @@ cmd_delete() {
   log_info "Deleted sandbox '${task_id}' (released port ${task_port} and removed ${task_dir})."
 }
 
+cmd_caido() {
+  ensure_dirs
+  local action="${1:-status}"
+  local caido_bin="${HOME}/.local/bin/caido-cli"
+  local unit_dir="${HOME}/.config/systemd/user"
+  local unit_file="${unit_dir}/caido-sandbox.service"
+
+  case "$action" in
+    install)
+      mkdir -p "${HOME}/.local/bin" "$unit_dir"
+      if [[ ! -x "$caido_bin" ]]; then
+        require_cmd curl
+        require_cmd tar
+        local arch
+        arch="$(uname -m)"
+        local ver="${DSH_CAIDO_VERSION}"
+        local url="https://caido.download/releases/v${ver}/caido-cli-v${ver}-linux-${arch}.tar.gz"
+        log_info "Downloading caido-cli v${ver} (${arch}) from ${url}..."
+        local tmp_tgz
+        tmp_tgz="$(mktemp /tmp/caido-cli-XXXXXX.tar.gz)"
+        curl -fsSL -o "$tmp_tgz" "$url"
+        tar -xzf "$tmp_tgz" -C "${HOME}/.local/bin" caido-cli
+        chmod +x "$caido_bin"
+        rm -f "$tmp_tgz"
+        log_info "Installed caido-cli at ${caido_bin} ($("$caido_bin" --version 2>/dev/null || true))"
+      else
+        log_info "caido-cli already installed at ${caido_bin}."
+      fi
+
+      cat > "$unit_file" <<EOF
+[Unit]
+Description=Caido Web Security Auditing Proxy (upstream for dsh-sandbox mitmproxy)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${caido_bin} --proxy-listen 127.0.0.1:${DSH_CAIDO_PROXY_PORT} --ui-listen ${DSH_CAIDO_UI_HOST}:${DSH_CAIDO_UI_PORT} --allow-guests --no-open
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now caido-sandbox.service
+      log_info "Installed & started caido-sandbox.service (Proxy: 127.0.0.1:${DSH_CAIDO_PROXY_PORT}, UI: http://${DSH_CAIDO_UI_HOST}:${DSH_CAIDO_UI_PORT})"
+      log_info "Run 'dsh-sandbox caido enable' to chain mitmproxy upstream to Caido."
+      ;;
+    enable)
+      if [[ ! -f "$unit_file" ]]; then
+        log_err "caido-sandbox.service not found. Run 'dsh-sandbox caido install' first."
+        return 1
+      fi
+      systemctl --user start caido-sandbox.service
+      if grep -q '^DSH_MITM_UPSTREAM=' "$SANDBOX_ENV_FILE"; then
+        sed -i "s|^DSH_MITM_UPSTREAM=.*|DSH_MITM_UPSTREAM=\"http://127.0.0.1:${DSH_CAIDO_PROXY_PORT}\"|" "$SANDBOX_ENV_FILE"
+      else
+        printf '\nDSH_MITM_UPSTREAM="http://127.0.0.1:%s"\n' "$DSH_CAIDO_PROXY_PORT" >> "$SANDBOX_ENV_FILE"
+      fi
+      MITM_UPSTREAM="http://127.0.0.1:${DSH_CAIDO_PROXY_PORT}"
+      log_info "Chained mitmproxy upstream -> Caido (http://127.0.0.1:${DSH_CAIDO_PROXY_PORT}); reloading mitmproxy..."
+      cmd_sync
+      ;;
+    disable)
+      if grep -q '^DSH_MITM_UPSTREAM=' "$SANDBOX_ENV_FILE"; then
+        sed -i 's|^DSH_MITM_UPSTREAM=.*|DSH_MITM_UPSTREAM=""|' "$SANDBOX_ENV_FILE"
+      fi
+      MITM_UPSTREAM=""
+      log_info "Disabled Caido upstream chaining (mitmproxy now direct); reloading mitmproxy..."
+      cmd_sync
+      ;;
+    start)
+      systemctl --user start caido-sandbox.service
+      log_info "Started caido-sandbox.service (UI: http://${DSH_CAIDO_UI_HOST}:${DSH_CAIDO_UI_PORT})"
+      ;;
+    stop)
+      systemctl --user stop caido-sandbox.service
+      log_info "Stopped caido-sandbox.service."
+      ;;
+    restart)
+      systemctl --user restart caido-sandbox.service
+      log_info "Restarted caido-sandbox.service (UI: http://${DSH_CAIDO_UI_HOST}:${DSH_CAIDO_UI_PORT})"
+      ;;
+    status|*)
+      local cstate="not-installed"
+      if [[ -f "$unit_file" ]]; then
+        cstate="$(systemctl --user is-active caido-sandbox.service 2>/dev/null || printf 'inactive')"
+      fi
+      printf 'Caido Service:    %s (%s)\n' "$cstate" "$unit_file"
+      printf 'Caido Proxy:      http://127.0.0.1:%s\n' "$DSH_CAIDO_PROXY_PORT"
+      printf 'Caido Web UI:     http://%s:%s\n' "$DSH_CAIDO_UI_HOST" "$DSH_CAIDO_UI_PORT"
+      printf 'mitm Upstream:    %s\n' "${MITM_UPSTREAM:-direct}"
+      printf '\nSOCKS5 出站翻墙配置方式:\n'
+      printf '  - 使用 Caido 时: 打开 Caido Web UI -> Settings -> Network -> Upstream Proxies -> SOCKS 添加 socks5 代理\n'
+      printf '  - 不经 Caido 时: 在 dsh-sandbox config edit 中设置 DSH_MITM_UPSTREAM="socks5://host:port" 后执行 dsh-sandbox sync\n'
+      ;;
+  esac
+}
+
 cmd_config() {
   ensure_dirs
   local action="${1:-show}"
@@ -1948,6 +2087,7 @@ Subcommands:
   delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop container, free pinned port & remove all task data)
   auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
   config [show|edit|path]                           View or edit unified config file (~/.dsh-sandbox/sandbox.env)
+  caido <install|enable|disable|start|stop|restart|status>  Manage Caido auditing proxy service & upstream chaining
   build [--version <ver>]                           Build or rebuild the isolated Docker sandbox image (optional dsh version)
   setup-firewall                                    Configure reboot-persistent Docker bridge firewall (br-dshbox -> mitmproxy only)
   sync                                              Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
@@ -2013,6 +2153,9 @@ main() {
       ;;
     config)
       cmd_config "$@"
+      ;;
+    caido)
+      cmd_caido "$@"
       ;;
     build)
       cmd_build "$@"
