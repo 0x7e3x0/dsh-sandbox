@@ -276,6 +276,9 @@ CHAIN="${DSH_IPTABLES_CHAIN}"
 /usr/sbin/iptables -C OUTPUT -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN" 2>/dev/null \
   || /usr/sbin/iptables -I OUTPUT 1 -m owner --uid-owner "\$SANDBOX_USER" -j "\$CHAIN"
 /usr/sbin/iptables -A "\$CHAIN" -d "\${MITM_HOST}/32" -p tcp --dport "\$MITM_PORT" -j ACCEPT
+# Block host normal dsh ego-browser bridge (53820), allow sandbox internal Chromium CDP ephemeral ports (32768-60999)
+/usr/sbin/iptables -A "\$CHAIN" -d 127.0.0.1/32 -p tcp --dport 53820 -j REJECT --reject-with icmp-port-unreachable
+/usr/sbin/iptables -A "\$CHAIN" -d 127.0.0.1/32 -p tcp --dport 32768:60999 -j ACCEPT
 /usr/sbin/iptables -A "\$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 /usr/sbin/iptables -A "\$CHAIN" -j REJECT --reject-with icmp-port-unreachable
 
@@ -369,6 +372,10 @@ EOF
     [[ -d "${HOME}/.local/bin" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/bin"
     [[ -d "${HOME}/.local/lib" ]] && setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/.local/lib"
     [[ -d "${HOME}/.local/lib/node_modules" ]] && setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/lib/node_modules"
+    if [[ -d "${HOME}/.local/share/ego-lite-linux" ]]; then
+      setfacl -m "u:${DSH_SANDBOX_USER}:--x" "${HOME}/.local/share"
+      setfacl -R -m "u:${DSH_SANDBOX_USER}:rX" "${HOME}/.local/share/ego-lite-linux"
+    fi
   fi
 
   # Read-only access to patched dsh installation in ~/workplace/dsh (if present)
@@ -539,6 +546,7 @@ port_file.parent.mkdir(parents=True, exist_ok=True)
 def is_port_free(port: int) -> bool:
     for host in {bind_host, "127.0.0.1"}:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind((host, port))
         except OSError:
@@ -1130,6 +1138,7 @@ cmd_start() {
     --new-session
     --proc /proc
     --dev /dev
+    --tmpfs /dev/shm
     --tmpfs /tmp
     --tmpfs /run
     --tmpfs /var/tmp
@@ -1234,6 +1243,11 @@ cmd_start() {
     done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("ro_overlay_dirs", [])))' "$MITM_STATE_FILE" 2>/dev/null || true)
   fi
 
+  local ego_bridge_port=$((53821 + task_port - DSH_PORT_START))
+  if (( ego_bridge_port <= 53820 || ego_bridge_port > 65000 )); then
+    ego_bridge_port=53821
+  fi
+
   # Clean environment & inject safe vars + proxy + certs + placeholder API keys
   bwrap_args+=(
     --clearenv
@@ -1247,6 +1261,11 @@ cmd_start() {
     --setenv DSH_SANDBOX_TASK_ID "$task_id"
     --setenv DSH_SANDBOX_HOST "$DSH_WEB_HOST"
     --setenv DSH_SANDBOX_PORT "$task_port"
+    --setenv EGO_LOGIN_EXTENSION_PORT "$ego_bridge_port"
+    --setenv EGO_LINUX_STATE_DIR "/tmp/ego-state"
+    --setenv XDG_STATE_HOME "/tmp/xdg-state"
+    --setenv XDG_CACHE_HOME "/tmp/xdg-cache"
+    --setenv XDG_CONFIG_HOME "/tmp/xdg-config"
     --setenv HTTP_PROXY "$proxy_url"
     --setenv HTTPS_PROXY "$proxy_url"
     --setenv ALL_PROXY "$proxy_url"
