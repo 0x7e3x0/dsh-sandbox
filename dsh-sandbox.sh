@@ -57,6 +57,8 @@ CERTS_DIR="${SANDBOX_ROOT}/certs"
 
 MITM_HOST="${DSH_MITM_HOST:-127.0.0.1}"
 MITM_PORT="${DSH_MITM_PORT:-18080}"
+MITM_WEB="${DSH_MITM_WEB:-1}"
+MITM_WEB_PORT="${DSH_MITM_WEB_PORT:-18081}"
 MITM_CONFDIR="${DSH_MITM_CONFDIR:-${HOME}/.mitmproxy}"
 MITM_PID_FILE="${STATE_DIR}/mitm.pid"
 MITM_STATE_FILE="${STATE_DIR}/mitm.json"
@@ -82,6 +84,7 @@ if [[ -z "${DSH_WEB_HOST:-}" ]]; then
 fi
 DSH_PORT_START="${DSH_PORT_START:-19100}"
 DSH_PORT_END="${DSH_PORT_END:-19199}"
+MITM_WEB_HOST="${DSH_MITM_WEB_HOST:-${DSH_WEB_HOST}}"
 
 # Mandatory iptables proxy enforcement (fail-closed by default)
 DSH_ENFORCE_IPTABLES="${DSH_ENFORCE_IPTABLES:-1}"
@@ -148,9 +151,15 @@ DSH_WEB_HOST="${DSH_WEB_HOST}"
 DSH_PORT_START="19100"
 DSH_PORT_END="19199"
 
-# --- 3. mitmproxy 正向代理与白名单 ---
+# --- 3. mitmproxy 正向代理、Web Dashboard 与白名单 ---
 DSH_MITM_HOST="127.0.0.1"
 DSH_MITM_PORT="18080"
+# 启用 mitmweb 官方实时抓包 Dashboard (1=开启, 0=仅后台 mitmdump)
+DSH_MITM_WEB="1"
+DSH_MITM_WEB_HOST="${DSH_WEB_HOST}"
+DSH_MITM_WEB_PORT="18081"
+# 可选：自定义 mitmweb 登录密码（留空则每次 sync 自动生成随机 token，通过 dsh-sandbox auth 查看）
+# DSH_MITM_WEB_PASSWORD="your-dashboard-password"
 # 额外放行的模型域名（逗号分隔，支持 host:port 与 *.example.com）
 DSH_EXTRA_ALLOWED_HOSTS=""
 
@@ -609,7 +618,7 @@ cmd_stop_mitm() {
     log_info "mitmdump is not running."
   fi
 
-  rm -f "$MITM_PID_FILE"
+  rm -f "$MITM_PID_FILE" "${STATE_DIR}/mitm-web-url"
   write_mitm_state "stopped" "" "$(utc_now)" "0" "0" "0" "[]"
 }
 
@@ -656,21 +665,56 @@ print(json.dumps(d.get("ro_overlay_dirs", [])))
   fi
 
   mkdir -p "$MITM_CONFDIR"
-  log_info "Starting mitmdump on ${MITM_HOST}:${MITM_PORT} with in-memory pipe key injection..."
+  local mitm_bin="mitmdump"
+  local -a mitm_extra_args=()
+  if [[ "$MITM_WEB" == "1" ]] && command -v mitmweb >/dev/null 2>&1; then
+    mitm_bin="mitmweb"
+    mitm_extra_args=(
+      --web-host "$MITM_WEB_HOST"
+      --web-port "$MITM_WEB_PORT"
+      --no-web-open-browser
+    )
+    local web_pw=""
+    if [[ -r "$SANDBOX_ENV_FILE" ]]; then
+      web_pw="$(python3 -c '
+import re, sys
+from pathlib import Path
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    m = re.match(r"^\s*(?:export\s+)?DSH_MITM_WEB_PASSWORD\s*=\s*[\x27\"]?(.+?)[\x27\"]?\s*(?:#.*)?$", line)
+    if m:
+        print(m.group(1).strip())
+        break
+' "$SANDBOX_ENV_FILE" 2>/dev/null || true)"
+    fi
+    if [[ -n "$web_pw" ]]; then
+      mitm_extra_args+=(--set "web_password=${web_pw}")
+    fi
+    unset web_pw
+    log_info "Starting mitmweb on ${MITM_HOST}:${MITM_PORT} (Dashboard: http://${MITM_WEB_HOST}:${MITM_WEB_PORT}) with in-memory pipe key injection..."
+  else
+    log_info "Starting mitmdump on ${MITM_HOST}:${MITM_PORT} with in-memory pipe key injection..."
+  fi
+
+  local log_offset=0
+  if [[ -f "$MITM_LOG_FILE" ]]; then
+    log_offset="$(wc -c < "$MITM_LOG_FILE" 2>/dev/null || printf '0')"
+  fi
 
   # Pass secrets_json exclusively via an anonymous kernel pipe on FD 3 (never hits disk or /proc/environ)
   (
     printf '%s' "$secrets_json"
   ) | (
     exec 3<&0 </dev/null
+    PYTHONUNBUFFERED=1 \
     DSH_MITM_SECRETS_FD=3 \
     DSH_MITM_AUDIT_LOG="$AUDIT_LOG_FILE" \
-      nohup mitmdump \
+      nohup "$mitm_bin" \
         --listen-host "$MITM_HOST" \
         --listen-port "$MITM_PORT" \
         --set block_global=true \
         --set confdir="$MITM_CONFDIR" \
         --set flow_detail=0 \
+        "${mitm_extra_args[@]}" \
         -s "$INJECT_PY" \
         >> "$MITM_LOG_FILE" 2>&1 &
     echo "$!" > "$MITM_PID_FILE"
@@ -679,11 +723,11 @@ print(json.dumps(d.get("ro_overlay_dirs", [])))
   # Scrub secret payload from shell memory immediately
   unset secrets_json
 
-  # Wait briefly for mitmdump to bind port
+  # Wait briefly for mitmproxy to bind port
   local i ready=0
   for ((i = 0; i < 30; i++)); do
     if ! is_mitm_running; then
-      log_err "mitmdump exited unexpectedly. Tail of ${MITM_LOG_FILE}:"
+      log_err "${mitm_bin} exited unexpectedly. Tail of ${MITM_LOG_FILE}:"
       tail -n 20 "$MITM_LOG_FILE" >&2 || true
       return 1
     fi
@@ -695,7 +739,38 @@ print(json.dumps(d.get("ro_overlay_dirs", [])))
   done
 
   if [[ "$ready" -ne 1 ]]; then
-    log_warn "mitmdump is running (PID $(cat "$MITM_PID_FILE")), but port ${MITM_PORT} did not respond within 6s."
+    log_warn "${mitm_bin} is running (PID $(cat "$MITM_PID_FILE")), but port ${MITM_PORT} did not respond within 6s."
+  fi
+
+  # Capture mitmweb dashboard URL (with auto-generated token if no custom password)
+  local web_url_file="${STATE_DIR}/mitm-web-url"
+  rm -f "$web_url_file"
+  if [[ "$mitm_bin" == "mitmweb" ]]; then
+    sleep 0.4
+    local web_url=""
+    web_url="$(python3 - "$MITM_LOG_FILE" "$log_offset" "$MITM_WEB_HOST" "$MITM_WEB_PORT" <<'PYEOF'
+import re, sys
+from pathlib import Path
+log_p = Path(sys.argv[1])
+offset = int(sys.argv[2])
+host = sys.argv[3]
+port = sys.argv[4]
+text = ""
+if log_p.is_file():
+    with log_p.open("rb") as fh:
+        fh.seek(offset)
+        text = fh.read().decode("utf-8", errors="ignore")
+matches = re.findall(r"Web server listening at (https?://[^\s]+)", text)
+if matches:
+    print(matches[-1])
+else:
+    print(f"http://{host}:{port}/")
+PYEOF
+)"
+    if [[ -n "$web_url" ]]; then
+      (umask 077; printf '%s\n' "$web_url" > "$web_url_file")
+      log_info "mitmweb Dashboard: ${web_url}"
+    fi
   fi
 
   build_ca_bundle
@@ -1349,9 +1424,12 @@ if mitm_state_path.exists():
         pass
 
 status_label = "RUNNING" if running else "STOPPED"
+web_url_path = mitm_state_path.parent / "mitm-web-url"
+mitm_web_url = web_url_path.read_text(encoding="utf-8").strip() if (running and web_url_path.is_file()) else "-"
 print(f"\n[1] mitmproxy Proxy: {status_label}")
 print(f"    PID:             {pid if running else '-'}")
 print(f"    Listen:          http://{state.get('host', '127.0.0.1')}:{state.get('port', 18080)}")
+print(f"    Web Dashboard:   {mitm_web_url}")
 print(f"    Keys in memory:  {state.get('keys_count', 0) if running else 0}")
 print(f"    Whitelisted:     {state.get('allowed_hosts_count', 0)} host(s)")
 print(f"    Last sync:       {state.get('synced_at', '-')}")
@@ -1506,6 +1584,10 @@ elif filt:
     show_sandboxes(filt)
 else:
     show_normal()
+    web_url_file = runs_dir.parent / "state" / "mitm-web-url"
+    if web_url_file.is_file():
+        print("\n[mitmweb Traffic Dashboard]")
+        print(f"  Dashboard:  {web_url_file.read_text(encoding='utf-8').strip()}")
     show_sandboxes("")
 PYEOF
 }
