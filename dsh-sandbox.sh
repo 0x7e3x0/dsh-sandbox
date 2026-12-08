@@ -15,8 +15,39 @@ case ":${PATH}:" in
   *) export PATH="${HOME}/.local/bin:${PATH}" ;;
 esac
 
-DSH_SOURCE_DIR="${DSH_SOURCE_DIR:-${HOME}/.dsh}"
 SANDBOX_ROOT="${DSH_SANDBOX_ROOT:-${HOME}/.dsh-sandbox}"
+SANDBOX_ENV_FILE="${SANDBOX_ROOT}/sandbox.env"
+
+# Load non-secret DSH_* settings from ~/.dsh-sandbox/sandbox.env (real API keys are
+# intentionally NOT sourced here; they are read only by sanitize_dsh.py -> mitmproxy pipe).
+if [[ -r "$SANDBOX_ENV_FILE" && ! -L "$SANDBOX_ENV_FILE" ]]; then
+  while IFS= read -r _line || [[ -n "$_line" ]]; do
+    [[ "$_line" =~ ^[[:space:]]*(#|$) ]] && continue
+    if [[ "$_line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+      _k="${BASH_REMATCH[2]}"
+      _v="${BASH_REMATCH[3]}"
+      # Never source secret keys into controller shell env
+      case "$_k" in
+        *API_KEY*|*SECRET*|*TOKEN*|*PASSWORD*) continue ;;
+      esac
+      # Strip inline comments & surrounding quotes
+      _v="${_v%%#*}"
+      _v="${_v#"${_v%%[![:space:]]*}"}"
+      _v="${_v%"${_v##*[![:space:]]}"}"
+      if [[ "$_v" =~ ^\"(.*)\"$ ]] || [[ "$_v" =~ ^\'(.*)\'$ ]]; then
+        _v="${BASH_REMATCH[1]}"
+      fi
+      # Respect explicit CLI env overrides (only set if currently unset)
+      if [[ -z "${!_k+x}" ]]; then
+        printf -v "$_k" '%s' "$_v"
+        export "$_k"
+      fi
+    fi
+  done < "$SANDBOX_ENV_FILE"
+  unset _line _k _v
+fi
+
+DSH_SOURCE_DIR="${DSH_SOURCE_DIR:-${HOME}/.dsh}"
 BASE_DSH_DIR="${SANDBOX_ROOT}/base.dsh"
 INTEGRATIONS_DIR="${SANDBOX_ROOT}/integrations"
 RUNS_DIR="${SANDBOX_ROOT}/runs"
@@ -89,12 +120,66 @@ DEFAULT_API_KEY_VARS=(
   AZURE_OPENAI_API_KEY
 )
 
+ensure_sandbox_env_file() {
+  if [[ -e "$SANDBOX_ENV_FILE" ]]; then
+    return 0
+  fi
+  cat > "$SANDBOX_ENV_FILE" <<EOF
+# ==============================================================================
+# dsh-sandbox 统一配置文件 (~/.dsh-sandbox/sandbox.env)
+# 权限固定为 600，仅宿主机读取，绝不挂载进沙箱；修改后执行 dsh-sandbox sync 生效
+# ==============================================================================
+
+# --- 1. 沙箱专用模型转发 (new-api) ---
+NEW_API_BASE_URL="http://192.168.123.201:3000/v1"
+SANDBOX_NEW_API_MODELS="deepseek-v4.1-flash"
+# 填入真实 API Key 后执行 dsh-sandbox sync 加载进 mitmproxy 内存：
+# NEW_API_API_KEY="sk-your-new-api-token"
+
+# 是否继承宿主机 ~/.dsh 模型配置与密钥 (0=不继承, 1=继承)
+DSH_INHERIT_MODELS="0"
+# 沙箱内禁用的插件 ID（逗号分隔）
+DSH_SANDBOX_DISABLE_PLUGINS="llm-deepseek,llm-deepseek-account"
+# 同步时强制排除的密钥名（逗号分隔）
+DSH_SANDBOX_EXCLUDE_KEYS="DEEPSEEK_API_KEY"
+
+# --- 2. 沙箱 Web UI 与固化端口段 ---
+DSH_WEB_HOST="${DSH_WEB_HOST}"
+DSH_PORT_START="19100"
+DSH_PORT_END="19199"
+
+# --- 3. mitmproxy 正向代理与白名单 ---
+DSH_MITM_HOST="127.0.0.1"
+DSH_MITM_PORT="18080"
+# 额外放行的模型域名（逗号分隔，支持 host:port 与 *.example.com）
+DSH_EXTRA_ALLOWED_HOSTS=""
+
+# --- 4. 目录与同步配置 ---
+DSH_SOURCE_DIR="${HOME}/.dsh"
+# 同步时额外跳过的目录名（逗号分隔）
+DSH_EXTRA_SKIP_DIRS=""
+# 可选：手动指定 dsh 可执行文件路径（留空自动优先 ~/workplace/dsh）
+# DSH_BIN="${HOME}/workplace/dsh/node_modules/.bin/dsh"
+
+# --- 5. 4C8G 单沙箱资源限额 (systemd-run) ---
+DSH_MEM_MAX="1536M"
+DSH_CPU_QUOTA="150%"
+DSH_TASKS_MAX="128"
+
+# --- 6. iptables 强制代理防火墙 (Fail-Closed) ---
+DSH_ENFORCE_IPTABLES="1"
+DSH_SANDBOX_USER="dshbox"
+EOF
+  chmod 600 "$SANDBOX_ENV_FILE" 2>/dev/null || true
+}
+
 ensure_dirs() {
   mkdir -p "$SANDBOX_ROOT" "$INTEGRATIONS_DIR" "$RUNS_DIR" "$STATE_DIR" "$LOGS_DIR" "$CERTS_DIR"
   chmod 700 "$STATE_DIR" "$LOGS_DIR" 2>/dev/null || true
   if [[ "$DSH_ENFORCE_IPTABLES" != "1" ]] || ! id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
     chmod 700 "$SANDBOX_ROOT" "$CERTS_DIR" 2>/dev/null || true
   fi
+  ensure_sandbox_env_file
 }
 
 utc_now() {
@@ -1499,6 +1584,36 @@ cmd_delete() {
   log_info "Deleted sandbox '${task_id}' (released port ${task_port} and removed ${task_dir})."
 }
 
+cmd_config() {
+  ensure_dirs
+  local action="${1:-show}"
+  case "$action" in
+    edit)
+      local editor="${EDITOR:-nano}"
+      "$editor" "$SANDBOX_ENV_FILE"
+      chmod 600 "$SANDBOX_ENV_FILE" 2>/dev/null || true
+      log_info "Updated ${SANDBOX_ENV_FILE}. Run 'dsh-sandbox sync' to apply model/proxy changes."
+      ;;
+    path)
+      printf '%s\n' "$SANDBOX_ENV_FILE"
+      ;;
+    show|*)
+      printf 'Config file: %s (mode 600; secrets masked below)\n\n' "$SANDBOX_ENV_FILE"
+      python3 - "$SANDBOX_ENV_FILE" <<'PYEOF'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+for line in p.read_text(encoding="utf-8").splitlines():
+    m = re.match(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)(.+)$", line)
+    if m and any(w in m.group(2).upper() for w in ("API_KEY", "SECRET", "TOKEN", "PASSWORD")):
+        print(f"{m.group(1)}{m.group(2)}{m.group(3)}<REDACTED>")
+    else:
+        print(line)
+PYEOF
+      ;;
+  esac
+}
+
 cmd_shell_hook() {
   local self_path
   self_path="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${SCRIPT_DIR}/dsh-sandbox.sh")"
@@ -1696,6 +1811,7 @@ Subcommands:
   logs <task_id> [lines]                            Show recent logs of a background sandbox
   delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop daemon, free pinned port & remove workspace)
   auth [task_id|normal]                             Show dsh web ?token=... authentication URLs (normal & sandboxes)
+  config [show|edit|path]                           View or edit unified config file (~/.dsh-sandbox/sandbox.env)
   setup-firewall                                    Configure dedicated dshbox user + reboot-persistent iptables mandatory proxy rules
   sync                                              Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
   status                                            Show mitmproxy status, firewall guard, workspaces, pinned ports, runs, and audit
@@ -1740,6 +1856,9 @@ main() {
       ;;
     auth)
       cmd_auth "$@"
+      ;;
+    config)
+      cmd_config "$@"
       ;;
     setup-firewall)
       cmd_setup_firewall "$@"
