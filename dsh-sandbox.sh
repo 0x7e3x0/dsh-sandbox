@@ -254,12 +254,13 @@ cmd_setup_firewall() {
 
   log_info "Configuring mandatory iptables proxy hardening for sandbox user '${DSH_SANDBOX_USER}' (proxy ${MITM_HOST}:${MITM_PORT})..."
 
-  # 1. Create dedicated low-privilege sandbox user if missing
+  # 1. Create dedicated low-privilege sandbox user if missing (locked password, /bin/bash for internal PTY)
   if ! id -u "$DSH_SANDBOX_USER" >/dev/null 2>&1; then
-    sudo useradd --system --no-create-home --shell /usr/sbin/nologin "$DSH_SANDBOX_USER"
+    sudo useradd --system --no-create-home --shell /bin/bash "$DSH_SANDBOX_USER"
     log_info "Created dedicated sandbox user: ${DSH_SANDBOX_USER}"
   else
-    log_info "Dedicated sandbox user '${DSH_SANDBOX_USER}' already exists."
+    sudo usermod -s /bin/bash "$DSH_SANDBOX_USER" 2>/dev/null || true
+    log_info "Dedicated sandbox user '${DSH_SANDBOX_USER}' already exists (shell=/bin/bash)."
   fi
 
   # 2. Install idempotent IPv4 + IPv6 firewall helper script
@@ -1254,6 +1255,7 @@ cmd_start() {
     --setenv HOME "$HOME"
     --setenv USER "$sandbox_user"
     --setenv LOGNAME "$sandbox_user"
+    --setenv SHELL "/bin/bash"
     --setenv TERM "${TERM:-xterm-256color}"
     --setenv LANG "${LANG:-C.UTF-8}"
     --setenv PATH "${PATH:-/usr/local/bin:/usr/bin:/bin}"
