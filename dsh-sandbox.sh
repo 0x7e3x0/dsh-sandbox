@@ -1,0 +1,1011 @@
+#!/usr/bin/env bash
+# dsh-sandbox.sh - Bubblewrap + mitmproxy security testing sandbox controller for dsh
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SANITIZE_PY="${SCRIPT_DIR}/sanitize_dsh.py"
+INJECT_PY="${SCRIPT_DIR}/inject_key.py"
+
+# Ensure ~/.local/bin is in PATH (for dsh, pipx/mitmdump, node symlinks)
+case ":${PATH}:" in
+  *":${HOME}/.local/bin:"*) ;;
+  *) export PATH="${HOME}/.local/bin:${PATH}" ;;
+esac
+
+DSH_SOURCE_DIR="${DSH_SOURCE_DIR:-${HOME}/.dsh}"
+SANDBOX_ROOT="${DSH_SANDBOX_ROOT:-${HOME}/.dsh-sandbox}"
+BASE_DSH_DIR="${SANDBOX_ROOT}/base.dsh"
+RUNS_DIR="${SANDBOX_ROOT}/runs"
+STATE_DIR="${SANDBOX_ROOT}/state"
+LOGS_DIR="${SANDBOX_ROOT}/logs"
+CERTS_DIR="${SANDBOX_ROOT}/certs"
+
+MITM_HOST="${DSH_MITM_HOST:-127.0.0.1}"
+MITM_PORT="${DSH_MITM_PORT:-18080}"
+MITM_CONFDIR="${DSH_MITM_CONFDIR:-${HOME}/.mitmproxy}"
+MITM_PID_FILE="${STATE_DIR}/mitm.pid"
+MITM_STATE_FILE="${STATE_DIR}/mitm.json"
+RUNS_LOG_FILE="${STATE_DIR}/runs.jsonl"
+AUDIT_LOG_FILE="${LOGS_DIR}/mitm-audit.jsonl"
+MITM_LOG_FILE="${LOGS_DIR}/mitmdump.log"
+CA_BUNDLE_FILE="${CERTS_DIR}/ca-bundle.pem"
+
+# 4C8G default per-sandbox resource limits
+DSH_MEM_MAX="${DSH_MEM_MAX:-1536M}"
+DSH_CPU_QUOTA="${DSH_CPU_QUOTA:-150%}"
+DSH_TASKS_MAX="${DSH_TASKS_MAX:-128}"
+
+# Fixed sandbox port range (pinned per task_id in runs/<task_id>/port)
+DSH_WEB_HOST="${DSH_WEB_HOST:-127.0.0.1}"
+DSH_PORT_START="${DSH_PORT_START:-19100}"
+DSH_PORT_END="${DSH_PORT_END:-19199}"
+
+# Common model API key env var names to populate with placeholders inside sandbox
+DEFAULT_API_KEY_VARS=(
+  OPENAI_API_KEY
+  ANTHROPIC_API_KEY
+  CLAUDE_API_KEY
+  GEMINI_API_KEY
+  GOOGLE_API_KEY
+  GOOGLE_GENERATIVE_AI_API_KEY
+  DEEPSEEK_API_KEY
+  DASHSCOPE_API_KEY
+  QWEN_API_KEY
+  OPENROUTER_API_KEY
+  GROQ_API_KEY
+  MISTRAL_API_KEY
+  COHERE_API_KEY
+  XAI_API_KEY
+  TOGETHER_API_KEY
+  PERPLEXITY_API_KEY
+  FIREWORKS_API_KEY
+  MOONSHOT_API_KEY
+  KIMI_API_KEY
+  ZHIPU_API_KEY
+  ZHIPUAI_API_KEY
+  GLM_API_KEY
+  SILICONFLOW_API_KEY
+  ARK_API_KEY
+  VOLCENGINE_API_KEY
+  MINIMAX_API_KEY
+  STEPFUN_API_KEY
+  AZURE_OPENAI_API_KEY
+)
+
+ensure_dirs() {
+  mkdir -p "$SANDBOX_ROOT" "$RUNS_DIR" "$STATE_DIR" "$LOGS_DIR" "$CERTS_DIR"
+  chmod 700 "$SANDBOX_ROOT" "$STATE_DIR" "$LOGS_DIR" "$CERTS_DIR" 2>/dev/null || true
+}
+
+utc_now() {
+  date -u +"%Y-%m-%dT%H:%M:%SZ"
+}
+
+log_info() {
+  printf '[dsh-sandbox] %s\n' "$*" >&2
+}
+
+log_warn() {
+  printf '[dsh-sandbox] WARN: %s\n' "$*" >&2
+}
+
+log_err() {
+  printf '[dsh-sandbox] ERROR: %s\n' "$*" >&2
+}
+
+require_cmd() {
+  local cmd="$1"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    log_err "Required command not found: ${cmd}"
+    return 1
+  fi
+}
+
+is_mitm_running() {
+  if [[ ! -f "$MITM_PID_FILE" ]]; then
+    return 1
+  fi
+  local pid
+  pid="$(cat "$MITM_PID_FILE" 2>/dev/null || true)"
+  if [[ -z "$pid" || ! "$pid" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  if kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+build_ca_bundle() {
+  ensure_dirs
+  local mitm_ca="${MITM_CONFDIR}/mitmproxy-ca-cert.pem"
+  local sys_ca=""
+  for candidate in \
+    /etc/ssl/certs/ca-certificates.crt \
+    /etc/pki/tls/certs/ca-bundle.crt \
+    /etc/ssl/cert.pem; do
+    if [[ -r "$candidate" ]]; then
+      sys_ca="$candidate"
+      break
+    fi
+  done
+
+  if [[ ! -r "$mitm_ca" ]]; then
+    log_warn "mitmproxy CA not found at ${mitm_ca} yet; waiting up to 5s..."
+    local i
+    for ((i = 0; i < 25; i++)); do
+      [[ -r "$mitm_ca" ]] && break
+      sleep 0.2
+    done
+  fi
+
+  if [[ ! -r "$mitm_ca" ]]; then
+    log_err "mitmproxy CA cert missing at ${mitm_ca}. Check ${MITM_LOG_FILE}."
+    return 1
+  fi
+
+  local tmp_bundle="${CA_BUNDLE_FILE}.tmp.$$"
+  : > "$tmp_bundle"
+  if [[ -n "$sys_ca" ]]; then
+    cat "$sys_ca" >> "$tmp_bundle"
+    printf '\n' >> "$tmp_bundle"
+  fi
+  cat "$mitm_ca" >> "$tmp_bundle"
+  chmod 644 "$tmp_bundle"
+  mv -f "$tmp_bundle" "$CA_BUNDLE_FILE"
+}
+
+write_mitm_state() {
+  local status="$1"
+  local pid="$2"
+  local synced_at="$3"
+  local allowed_hosts_count="$4"
+  local keys_count="$5"
+  local host_keys_count="$6"
+  local env_key_names_json="${7:-[]}"
+  local ro_overlay_dirs_json="${8:-[]}"
+
+  python3 - "$MITM_STATE_FILE" "$status" "$pid" "$MITM_HOST" "$MITM_PORT" "$synced_at" \
+    "$allowed_hosts_count" "$keys_count" "$host_keys_count" "$CA_BUNDLE_FILE" \
+    "$env_key_names_json" "$ro_overlay_dirs_json" <<'PYEOF'
+import json, sys
+from pathlib import Path
+
+state_file = Path(sys.argv[1])
+state_file.parent.mkdir(parents=True, exist_ok=True)
+data = {
+    "status": sys.argv[2],
+    "pid": int(sys.argv[3]) if sys.argv[3].isdigit() else None,
+    "host": sys.argv[4],
+    "port": int(sys.argv[5]),
+    "synced_at": sys.argv[6],
+    "allowed_hosts_count": int(sys.argv[7]),
+    "keys_count": int(sys.argv[8]),
+    "host_keys_count": int(sys.argv[9]),
+    "ca_bundle": sys.argv[10],
+    "env_key_names": json.loads(sys.argv[11]),
+    "ro_overlay_dirs": json.loads(sys.argv[12]),
+}
+tmp = state_file.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+tmp.replace(state_file)
+PYEOF
+}
+
+append_run_record() {
+  local action="$1"
+  local task_id="$2"
+  local pid="$3"
+  local workspace="$4"
+  local ephemeral_dir="$5"
+  local systemd_scoped="$6"
+  local exit_code="$7"
+  local port="${8:-}"
+
+  python3 - "$RUNS_LOG_FILE" "$(utc_now)" "$action" "$task_id" "$pid" \
+    "$workspace" "$ephemeral_dir" "$systemd_scoped" "$DSH_MEM_MAX" "$DSH_CPU_QUOTA" "$DSH_TASKS_MAX" "$exit_code" "$port" <<'PYEOF'
+import json, sys
+from pathlib import Path
+
+log_file = Path(sys.argv[1])
+log_file.parent.mkdir(parents=True, exist_ok=True)
+rec = {
+    "ts": sys.argv[2],
+    "action": sys.argv[3],
+    "task_id": sys.argv[4],
+    "pid": int(sys.argv[5]) if sys.argv[5].isdigit() else None,
+    "port": int(sys.argv[13]) if sys.argv[13].isdigit() else None,
+    "workspace": sys.argv[6],
+    "ephemeral_dir": sys.argv[7],
+    "systemd_scoped": sys.argv[8] == "true",
+    "limits": {
+        "memory_max": sys.argv[9],
+        "cpu_quota": sys.argv[10],
+        "tasks_max": sys.argv[11],
+    },
+    "exit_code": int(sys.argv[12]) if sys.argv[12].lstrip("-").isdigit() else None,
+}
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+PYEOF
+}
+
+allocate_or_get_task_port() {
+  local task_id="$1"
+  local requested_port="${2:-}"
+  python3 - "$RUNS_DIR" "$task_id" "$DSH_WEB_HOST" "$DSH_PORT_START" "$DSH_PORT_END" "$requested_port" <<'PYEOF'
+import socket, sys
+from pathlib import Path
+
+runs_dir = Path(sys.argv[1])
+task_id = sys.argv[2]
+bind_host = sys.argv[3]
+port_start = int(sys.argv[4])
+port_end = int(sys.argv[5])
+requested = sys.argv[6].strip()
+
+port_file = runs_dir / task_id / "port"
+port_file.parent.mkdir(parents=True, exist_ok=True)
+
+def is_port_free(port: int) -> bool:
+    for host in {bind_host, "127.0.0.1"}:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind((host, port))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+# Collect ports already pinned to OTHER tasks
+reserved_by_others: dict[int, str] = {}
+if runs_dir.exists():
+    for d in runs_dir.iterdir():
+        if not d.is_dir() or d.name == task_id:
+            continue
+        pf = d / "port"
+        if pf.is_file():
+            raw = pf.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                reserved_by_others[int(raw)] = d.name
+
+if requested:
+    if not requested.isdigit():
+        print(f"Invalid port: {requested}", file=sys.stderr)
+        sys.exit(2)
+    p = int(requested)
+    if not (1024 <= p <= 65535):
+        print(f"Port out of range (1024-65535): {p}", file=sys.stderr)
+        sys.exit(2)
+    if p in reserved_by_others:
+        print(f"Port {p} is already pinned to task '{reserved_by_others[p]}'", file=sys.stderr)
+        sys.exit(2)
+    if not is_port_free(p):
+        print(f"Port {p} is currently in use on {bind_host}", file=sys.stderr)
+        sys.exit(2)
+    port_file.write_text(f"{p}\n", encoding="utf-8")
+    print(p)
+    sys.exit(0)
+
+# Reuse previously pinned port for this task_id
+if port_file.is_file():
+    raw = port_file.read_text(encoding="utf-8").strip()
+    if raw.isdigit():
+        p = int(raw)
+        if not is_port_free(p):
+            print(f"Pinned port {p} for task '{task_id}' is currently in use on {bind_host}. Stop the running instance or pass --port <port>.", file=sys.stderr)
+            sys.exit(3)
+        print(p)
+        sys.exit(0)
+
+# Allocate lowest unused & unreserved port in [port_start, port_end]
+for p in range(port_start, port_end + 1):
+    if p in reserved_by_others:
+        continue
+    if is_port_free(p):
+        port_file.write_text(f"{p}\n", encoding="utf-8")
+        print(p)
+        sys.exit(0)
+
+print(f"No free port available in fixed range {port_start}-{port_end}", file=sys.stderr)
+sys.exit(4)
+PYEOF
+}
+
+cmd_stop_mitm() {
+  ensure_dirs
+  if is_mitm_running; then
+    local pid
+    pid="$(cat "$MITM_PID_FILE")"
+    log_info "Stopping mitmdump (PID ${pid}) and clearing in-memory keys..."
+    kill -TERM "$pid" 2>/dev/null || true
+    local i
+    for ((i = 0; i < 20; i++)); do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    log_info "mitmdump stopped."
+  else
+    log_info "mitmdump is not running."
+  fi
+
+  rm -f "$MITM_PID_FILE"
+  write_mitm_state "stopped" "" "$(utc_now)" "0" "0" "0" "[]"
+}
+
+cmd_sync() {
+  ensure_dirs
+  require_cmd python3
+  require_cmd mitmdump
+
+  log_info "Read-only syncing ${DSH_SOURCE_DIR} -> ${BASE_DSH_DIR} (source will NEVER be modified)..."
+  local secrets_json
+  secrets_json="$(python3 "$SANITIZE_PY" --source "$DSH_SOURCE_DIR" --dest "$BASE_DSH_DIR")"
+
+  # Extract ONLY non-secret summary metadata via stdin (never argv or disk)
+  local meta_lines
+  meta_lines="$(printf '%s' "$secrets_json" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+st = d.get("stats", {})
+print(st.get("allowed_hosts_count", 0))
+print(st.get("all_keys_count", 0))
+print(st.get("host_keys_count", 0))
+print(st.get("files_sanitized", 0))
+print(st.get("replacements", 0))
+print(json.dumps(d.get("env_key_names", [])))
+print(json.dumps(d.get("ro_overlay_dirs", [])))
+')"
+
+  local allowed_hosts_count keys_count host_keys_count files_sanitized replacements env_key_names_json ro_overlay_dirs_json
+  {
+    read -r allowed_hosts_count
+    read -r keys_count
+    read -r host_keys_count
+    read -r files_sanitized
+    read -r replacements
+    read -r env_key_names_json
+    read -r ro_overlay_dirs_json
+  } <<< "$meta_lines"
+
+  log_info "Sanitized ${files_sanitized} file(s), replaced ${replacements} secret(s), collected ${keys_count} unique key(s) across ${allowed_hosts_count} whitelisted host(s)."
+
+  # Stop previous mitmdump before starting fresh instance with updated keys
+  if is_mitm_running; then
+    cmd_stop_mitm
+  fi
+
+  mkdir -p "$MITM_CONFDIR"
+  log_info "Starting mitmdump on ${MITM_HOST}:${MITM_PORT} with in-memory pipe key injection..."
+
+  # Pass secrets_json exclusively via an anonymous kernel pipe on FD 3 (never hits disk or /proc/environ)
+  (
+    printf '%s' "$secrets_json"
+  ) | (
+    exec 3<&0 </dev/null
+    DSH_MITM_SECRETS_FD=3 \
+    DSH_MITM_AUDIT_LOG="$AUDIT_LOG_FILE" \
+      nohup mitmdump \
+        --listen-host "$MITM_HOST" \
+        --listen-port "$MITM_PORT" \
+        --set block_global=true \
+        --set confdir="$MITM_CONFDIR" \
+        --set flow_detail=0 \
+        -s "$INJECT_PY" \
+        >> "$MITM_LOG_FILE" 2>&1 &
+    echo "$!" > "$MITM_PID_FILE"
+  )
+
+  # Scrub secret payload from shell memory immediately
+  unset secrets_json
+
+  # Wait briefly for mitmdump to bind port
+  local i ready=0
+  for ((i = 0; i < 30; i++)); do
+    if ! is_mitm_running; then
+      log_err "mitmdump exited unexpectedly. Tail of ${MITM_LOG_FILE}:"
+      tail -n 20 "$MITM_LOG_FILE" >&2 || true
+      return 1
+    fi
+    if python3 -c "import socket, sys; s=socket.socket(); s.settimeout(0.2); s.connect((sys.argv[1], int(sys.argv[2]))); s.close()" "$MITM_HOST" "$MITM_PORT" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.2
+  done
+
+  if [[ "$ready" -ne 1 ]]; then
+    log_warn "mitmdump is running (PID $(cat "$MITM_PID_FILE")), but port ${MITM_PORT} did not respond within 6s."
+  fi
+
+  build_ca_bundle
+
+  local mitm_pid
+  mitm_pid="$(cat "$MITM_PID_FILE")"
+  write_mitm_state "running" "$mitm_pid" "$(utc_now)" \
+    "$allowed_hosts_count" "$keys_count" "$host_keys_count" "$env_key_names_json" "$ro_overlay_dirs_json"
+
+  log_info "mitmdump ready (PID ${mitm_pid}) on http://${MITM_HOST}:${MITM_PORT}"
+}
+
+validate_task_id() {
+  local tid="$1"
+  if [[ ! "$tid" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    log_err "Invalid task_id '${tid}'. Allowed characters: A-Z a-z 0-9 . _ -"
+    return 1
+  fi
+}
+
+cmd_start() {
+  ensure_dirs
+  require_cmd bwrap
+  require_cmd python3
+
+  local task_id=""
+  local requested_port="${DSH_WEB_PORT:-}"
+  local -a extra_cmd=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port)
+        if [[ $# -lt 2 ]]; then
+          log_err "--port requires a port number"
+          return 1
+        fi
+        requested_port="$2"
+        shift 2
+        ;;
+      --port=*)
+        requested_port="${1#*=}"
+        shift
+        ;;
+      --)
+        shift
+        extra_cmd=("$@")
+        break
+        ;;
+      -*)
+        log_err "Unknown option for start: $1"
+        return 1
+        ;;
+      *)
+        if [[ -z "$task_id" ]]; then
+          task_id="$1"
+          shift
+        else
+          extra_cmd=("$@")
+          break
+        fi
+        ;;
+    esac
+  done
+
+  if [[ -z "$task_id" ]]; then
+    task_id="task-$(date +%Y%m%d-%H%M%S)"
+  fi
+  validate_task_id "$task_id"
+
+  # Auto-sync if base.dsh missing or mitmdump not running
+  if [[ ! -d "$BASE_DSH_DIR" ]] || ! is_mitm_running; then
+    log_info "Sandbox base or mitmproxy not ready; running sync first..."
+    cmd_sync
+  fi
+  if [[ ! -r "$CA_BUNDLE_FILE" ]]; then
+    build_ca_bundle
+  fi
+
+  local workspace_dir="${RUNS_DIR}/${task_id}/workspace"
+  mkdir -p "$workspace_dir"
+
+  # Pin or reuse fixed port from [DSH_PORT_START..DSH_PORT_END] (default 19100-19199)
+  local task_port
+  task_port="$(allocate_or_get_task_port "$task_id" "$requested_port")"
+
+  # Ephemeral writable .dsh copy destroyed automatically on exit
+  EPHEMERAL_DSH="$(mktemp -d "/tmp/dsh-ephemeral-${task_id}-XXXXXX")"
+  chmod 700 "$EPHEMERAL_DSH"
+
+  CLEANED_UP=0
+  ACTIVE_TASK_ID="$task_id"
+  ACTIVE_TASK_PORT="$task_port"
+  ACTIVE_WORKSPACE_DIR="$workspace_dir"
+  ACTIVE_SYSTEMD_SCOPED="false"
+  cleanup_ephemeral() {
+    local rc=$?
+    if [[ "${CLEANED_UP:-0}" -eq 0 ]]; then
+      CLEANED_UP=1
+      rm -rf "${EPHEMERAL_DSH:-}" 2>/dev/null || true
+      append_run_record "stop" "${ACTIVE_TASK_ID:-unknown}" "$$" "${ACTIVE_WORKSPACE_DIR:-}" "${EPHEMERAL_DSH:-}" "${ACTIVE_SYSTEMD_SCOPED:-false}" "$rc" "${ACTIVE_TASK_PORT:-}" || true
+      log_info "Task '${ACTIVE_TASK_ID:-unknown}' (port=${ACTIVE_TASK_PORT:-?}) exited (code=${rc}); ephemeral .dsh destroyed. Workspace preserved at: ${ACTIVE_WORKSPACE_DIR:-}"
+    fi
+  }
+  trap cleanup_ephemeral EXIT INT TERM HUP
+
+  # Clone base.dsh -> EPHEMERAL_DSH preserving permissions & symlinks
+  if [[ -d "$BASE_DSH_DIR" ]]; then
+    cp -a "${BASE_DSH_DIR}/." "$EPHEMERAL_DSH/" 2>/dev/null || true
+  fi
+  python3 "$SANITIZE_PY" --apply-task-id "$EPHEMERAL_DSH" "$task_id"
+
+  local placeholder="sk-sandbox-${task_id}"
+  local proxy_url="http://${MITM_HOST}:${MITM_PORT}"
+  local ca_in_sandbox="/etc/ssl/certs/ca-certificates.crt"
+
+  # Build bwrap arguments
+  local -a bwrap_args=(
+    --unshare-all
+    --share-net
+    --die-with-parent
+    --new-session
+    --proc /proc
+    --dev /dev
+    --tmpfs /tmp
+    --tmpfs /run
+    --tmpfs /var/tmp
+    --ro-bind /usr /usr
+    --ro-bind-try /bin /bin
+    --ro-bind-try /sbin /sbin
+    --ro-bind-try /lib /lib
+    --ro-bind-try /lib64 /lib64
+    --ro-bind /etc /etc
+    --ro-bind-try /opt /opt
+    --ro-bind-try /usr/local /usr/local
+    --ro-bind "$CA_BUNDLE_FILE" "$ca_in_sandbox"
+    --tmpfs "$HOME"
+  )
+
+  # Mount common user-space toolchains read-only
+  local -a user_toolchains=(
+    "${HOME}/.local"
+    "${HOME}/.nvm"
+    "${HOME}/.pyenv"
+    "${HOME}/.cargo"
+    "${HOME}/.rustup"
+    "${HOME}/.uv"
+    "${HOME}/.npm-global"
+    "${HOME}/.bun"
+    "${HOME}/.go"
+    "${HOME}/go"
+    "${HOME}/.volta"
+    "${HOME}/.asdf"
+    "${HOME}/.mise"
+  )
+  local tc
+  for tc in "${user_toolchains[@]}"; do
+    bwrap_args+=(--ro-bind-try "$tc" "$tc")
+  done
+
+  # Auto-detect dsh & node binary locations (resolving symlinks, e.g. ~/.hermes/node/bin/node)
+  local dsh_bin=""
+  local runtime_bin
+  for runtime_bin in dsh node; do
+    if command -v "$runtime_bin" >/dev/null 2>&1; then
+      local bin_path bin_real bin_dir bin_prefix
+      bin_path="$(command -v "$runtime_bin")"
+      [[ "$runtime_bin" == "dsh" ]] && dsh_bin="$bin_path"
+      bin_real="$(readlink -f "$bin_path" 2>/dev/null || printf '%s' "$bin_path")"
+      bin_dir="$(dirname "$bin_real")"
+      bin_prefix="$(dirname "$bin_dir")"
+      local mount_target
+      for mount_target in "$(dirname "$bin_path")" "$bin_dir" "$bin_prefix"; do
+        case "$mount_target" in
+          /|/usr|/usr/*|/bin|/sbin|/opt|/opt/*|/usr/local|/usr/local/*|"$HOME")
+            ;;
+          "${HOME}/.local"|"${HOME}/.local"/*|"${HOME}/.nvm"/*|"${HOME}/.pyenv"/*|"${HOME}/.cargo"/*|"${HOME}/.uv"/*|"${HOME}/.npm-global"/*)
+            ;;
+          *)
+            # Only mount bin_prefix if it ends with a bin dir (e.g. ~/.hermes/node for .../node/bin/node)
+            if [[ "$mount_target" == "$bin_prefix" && "$(basename "$bin_dir")" != "bin" ]]; then
+              continue
+            fi
+            if [[ -d "$mount_target" ]]; then
+              bwrap_args+=(--ro-bind-try "$mount_target" "$mount_target")
+            fi
+            ;;
+        esac
+      done
+    fi
+  done
+
+  # Mount ephemeral writable .dsh and persistent per-task /workspace
+  bwrap_args+=(
+    --bind "$EPHEMERAL_DSH" "${HOME}/.dsh"
+    --bind "$workspace_dir" /workspace
+    --chdir /workspace
+  )
+
+  # Overlay heavy immutable runtime dirs (e.g. profiles/web/node_modules, electron) strictly read-only
+  if [[ -r "$MITM_STATE_FILE" ]]; then
+    local rel_ov
+    while IFS= read -r rel_ov; do
+      [[ -z "$rel_ov" ]] && continue
+      if [[ -d "${DSH_SOURCE_DIR}/${rel_ov}" ]]; then
+        mkdir -p "${EPHEMERAL_DSH}/${rel_ov}"
+        bwrap_args+=(--ro-bind "${DSH_SOURCE_DIR}/${rel_ov}" "${HOME}/.dsh/${rel_ov}")
+      fi
+    done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("ro_overlay_dirs", [])))' "$MITM_STATE_FILE" 2>/dev/null || true)
+  fi
+
+  # Clean environment & inject safe vars + proxy + certs + placeholder API keys
+  bwrap_args+=(
+    --clearenv
+    --setenv HOME "$HOME"
+    --setenv USER "${USER:-$(id -un)}"
+    --setenv LOGNAME "${LOGNAME:-${USER:-$(id -un)}}"
+    --setenv TERM "${TERM:-xterm-256color}"
+    --setenv LANG "${LANG:-C.UTF-8}"
+    --setenv PATH "${PATH:-/usr/local/bin:/usr/bin:/bin}"
+    --setenv DSH_IN_SANDBOX "1"
+    --setenv DSH_SANDBOX_TASK_ID "$task_id"
+    --setenv DSH_SANDBOX_HOST "$DSH_WEB_HOST"
+    --setenv DSH_SANDBOX_PORT "$task_port"
+    --setenv HTTP_PROXY "$proxy_url"
+    --setenv HTTPS_PROXY "$proxy_url"
+    --setenv ALL_PROXY "$proxy_url"
+    --setenv http_proxy "$proxy_url"
+    --setenv https_proxy "$proxy_url"
+    --setenv all_proxy "$proxy_url"
+    --setenv NO_PROXY "localhost,127.0.0.1"
+    --setenv no_proxy "localhost,127.0.0.1"
+    --setenv SSL_CERT_FILE "$ca_in_sandbox"
+    --setenv REQUESTS_CA_BUNDLE "$ca_in_sandbox"
+    --setenv NODE_EXTRA_CA_CERTS "$ca_in_sandbox"
+    --setenv CURL_CA_BUNDLE "$ca_in_sandbox"
+    --setenv GIT_SSL_CAINFO "$ca_in_sandbox"
+  )
+
+  # Collect all API key env var names: defaults + discovered during sync + currently set *_API_KEY in host env
+  local -A api_key_var_set=()
+  local v
+  for v in "${DEFAULT_API_KEY_VARS[@]}"; do
+    api_key_var_set["$v"]=1
+  done
+
+  if [[ -r "$MITM_STATE_FILE" ]]; then
+    while IFS= read -r v; do
+      [[ -n "$v" ]] && api_key_var_set["$v"]=1
+    done < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d.get("env_key_names", [])))' "$MITM_STATE_FILE" 2>/dev/null || true)
+  fi
+
+  while IFS='=' read -r k _; do
+    if [[ "$k" =~ ^[A-Z0-9_]*(API_KEY|APIKEY|SECRET_KEY)$ ]]; then
+      api_key_var_set["$k"]=1
+    elif [[ "$k" =~ ^[A-Z0-9_]*(BASE_URL|API_BASE|MODEL)$ ]]; then
+      bwrap_args+=(--setenv "$k" "${!k}")
+    fi
+  done < <(env)
+
+  for v in "${!api_key_var_set[@]}"; do
+    bwrap_args+=(--setenv "$v" "$placeholder")
+  done
+
+  # Determine entrypoint command inside sandbox
+  local -a target_cmd=()
+  if [[ ${#extra_cmd[@]} -gt 0 ]]; then
+    target_cmd=("${extra_cmd[@]}")
+  elif [[ -n "$dsh_bin" ]]; then
+    target_cmd=("dsh" "web" "--host" "$DSH_WEB_HOST" "--port" "$task_port" "--no-open")
+  else
+    log_warn "'dsh' binary not found in PATH; launching interactive /bin/bash inside sandbox."
+    target_cmd=("/bin/bash" "-i")
+  fi
+
+  # Check if systemd-run --user --scope is available for 4C8G cgroup limits
+  local -a runner_prefix=()
+  if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -- true >/dev/null 2>&1; then
+    ACTIVE_SYSTEMD_SCOPED="true"
+    local unit_safe
+    unit_safe="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9_-' '_')"
+    runner_prefix=(
+      systemd-run --user --scope
+      "--unit=dsh-sandbox-${unit_safe}-$$"
+      -p "MemoryMax=${DSH_MEM_MAX}"
+      -p "CPUQuota=${DSH_CPU_QUOTA}"
+      -p "TasksMax=${DSH_TASKS_MAX}"
+      --
+    )
+    log_info "Launching task '${task_id}' with systemd-run limits (MemoryMax=${DSH_MEM_MAX}, CPUQuota=${DSH_CPU_QUOTA}, TasksMax=${DSH_TASKS_MAX})"
+  else
+    log_warn "systemd-run --user --scope unavailable; gracefully falling back to direct bwrap."
+  fi
+
+  log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
+  log_info "Workspace: ${workspace_dir} -> /workspace"
+  log_info "Proxy:     ${proxy_url} (placeholder: ${placeholder})"
+  append_run_record "start" "$task_id" "$$" "$workspace_dir" "$EPHEMERAL_DSH" "$ACTIVE_SYSTEMD_SCOPED" "0" "$task_port"
+
+  set +e
+  "${runner_prefix[@]}" bwrap "${bwrap_args[@]}" -- "${target_cmd[@]}"
+  local rc=$?
+  set -e
+  (exit "$rc") || true
+  cleanup_ephemeral
+  trap - EXIT INT TERM HUP
+  return "$rc"
+}
+
+cmd_status() {
+  ensure_dirs
+  python3 - "$MITM_STATE_FILE" "$MITM_PID_FILE" "$RUNS_DIR" "$RUNS_LOG_FILE" "$AUDIT_LOG_FILE" "$DSH_WEB_HOST" "$DSH_PORT_START" "$DSH_PORT_END" <<'PYEOF'
+import json, os, socket, sys
+from pathlib import Path
+
+mitm_state_path = Path(sys.argv[1])
+mitm_pid_path = Path(sys.argv[2])
+runs_dir = Path(sys.argv[3])
+runs_log_path = Path(sys.argv[4])
+audit_log_path = Path(sys.argv[5])
+web_host = sys.argv[6]
+port_start = sys.argv[7]
+port_end = sys.argv[8]
+
+def port_listening(host: str, port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.15)
+    try:
+        s.connect((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+print("=" * 64)
+print("  dsh Security Testing Sandbox - Status Dashboard")
+print("=" * 64)
+
+# 1. mitmproxy status
+pid = None
+running = False
+if mitm_pid_path.exists():
+    raw_pid = mitm_pid_path.read_text(encoding="utf-8").strip()
+    if raw_pid.isdigit():
+        pid = int(raw_pid)
+        try:
+            os.kill(pid, 0)
+            running = True
+        except OSError:
+            running = False
+
+state = {}
+if mitm_state_path.exists():
+    try:
+        state = json.loads(mitm_state_path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+
+status_label = "RUNNING" if running else "STOPPED"
+print(f"\n[1] mitmproxy Proxy: {status_label}")
+print(f"    PID:             {pid if running else '-'}")
+print(f"    Listen:          http://{state.get('host', '127.0.0.1')}:{state.get('port', 18080)}")
+print(f"    Keys in memory:  {state.get('keys_count', 0) if running else 0}")
+print(f"    Whitelisted:     {state.get('allowed_hosts_count', 0)} host(s)")
+print(f"    Last sync:       {state.get('synced_at', '-')}")
+print(f"    Sandbox Ports:   {web_host}:{port_start}-{port_end} (pinned per task)")
+
+# 2. Persistent workspaces & pinned ports
+print(f"\n[2] Saved Workspaces ({runs_dir}):")
+if runs_dir.exists():
+    tasks = sorted([p.name for p in runs_dir.iterdir() if p.is_dir()])
+    if tasks:
+        for t in tasks:
+            ws = runs_dir / t / "workspace"
+            pf = runs_dir / t / "port"
+            count = sum(1 for _ in ws.iterdir()) if ws.exists() else 0
+            port_str = "-"
+            live_str = "idle"
+            if pf.is_file():
+                raw_p = pf.read_text(encoding="utf-8").strip()
+                if raw_p.isdigit():
+                    port_str = raw_p
+                    if port_listening(web_host, int(raw_p)):
+                        live_str = "ACTIVE"
+            print(f"    - {t:<20} port={port_str:<5} [{live_str:<6}]  ({count} item(s) in workspace)")
+    else:
+        print("    (none)")
+else:
+    print("    (none)")
+
+# 3. Recent runs history
+print(f"\n[3] Recent Sandbox Runs ({runs_log_path}):")
+if runs_log_path.exists():
+    lines = [l for l in runs_log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    for line in lines[-8:]:
+        try:
+            r = json.loads(line)
+            scoped = "cgroup" if r.get("systemd_scoped") else "direct"
+            p_info = f" port={r.get('port')}" if r.get("port") else ""
+            rc = f" rc={r.get('exit_code')}" if r.get("action") == "stop" else ""
+            print(f"    {r.get('ts','?')}  {r.get('action','?'):<5}  task={r.get('task_id','?'):<18}{p_info} [{scoped}]{rc}")
+        except Exception:
+            pass
+else:
+    print("    (no runs recorded yet)")
+
+# 4. Audit log summary & alerts
+print(f"\n[4] Proxy Injection & Exfiltration Audit ({audit_log_path}):")
+if audit_log_path.exists():
+    events = []
+    for line in audit_log_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            events.append(json.loads(line))
+        except Exception:
+            pass
+    inject_cnt = sum(1 for e in events if e.get("event") == "INJECT")
+    alert_cnt = sum(1 for e in events if e.get("event") == "ALERT")
+    redact_cnt = sum(1 for e in events if e.get("event") == "REDACT")
+    print(f"    Summary: INJECT={inject_cnt}  ALERT(blocked)={alert_cnt}  REDACT={redact_cnt}")
+    alerts = [e for e in events if e.get("event") in ("ALERT", "REDACT")]
+    if alerts:
+        print("    Recent [ALERT]/[REDACT] events:")
+        for e in alerts[-10:]:
+            print(f"      ! {e.get('ts')} [{e.get('event')}] task={e.get('task_id')} host={e.get('host')} loc={e.get('location')} :: {e.get('detail')}")
+    else:
+        print("    No exfiltration alerts or redactions recorded.")
+else:
+    print("    (no audit log yet)")
+
+print("")
+PYEOF
+}
+
+cmd_shell_hook() {
+  local self_path
+  self_path="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${SCRIPT_DIR}/dsh-sandbox.sh")"
+  cat <<EOF
+# >>> dsh-sandbox shell-hook >>>
+# Append to ~/.bashrc or ~/.zshrc
+if [[ \$- == *i* ]] && [[ -z "\${DSH_IN_SANDBOX:-}" ]] && [[ -z "\${DSH_MENU_SHOWN:-}" ]]; then
+  export DSH_MENU_SHOWN=1
+  if [[ -x "${self_path}" ]]; then
+    "${self_path}" menu
+  fi
+fi
+# <<< dsh-sandbox shell-hook <<<
+EOF
+}
+
+cmd_menu() {
+  ensure_dirs
+  while true; do
+    printf '\n'
+    printf '====================================================\n'
+    printf '   dsh 安全测试沙箱 快速启动菜单 (bwrap + mitmproxy)\n'
+    printf '====================================================\n'
+    printf '  [1] 正常模式 (直接回车默认进入当前 Shell)\n'
+    printf '  [2] 启动新安全测试沙箱\n'
+    printf '  [3] 复用已有 workspace 续测\n'
+    printf '  [4] 重新同步插件并刷新 mitmproxy 密钥\n'
+    printf '  [5] 查看状态看板与外泄审计\n'
+    printf '  [6] 停止 mitmproxy 清空内存 Key\n'
+    printf '====================================================\n'
+
+    local choice=""
+    read -r -p "请选择 [1-6] (默认 1): " choice || return 0
+    choice="${choice:-1}"
+
+    case "$choice" in
+      1)
+        return 0
+        ;;
+      2)
+        local tid=""
+        read -r -p "输入任务名 task_id (留空自动生成): " tid || continue
+        cmd_start ${tid:+"$tid"} || true
+        ;;
+      3)
+        local -a tasks=()
+        if [[ -d "$RUNS_DIR" ]]; then
+          local d
+          for d in "$RUNS_DIR"/*; do
+            [[ -d "$d" ]] && tasks+=("$(basename "$d")")
+          done
+        fi
+        if [[ ${#tasks[@]} -eq 0 ]]; then
+          log_info "当前没有已保存的 workspace，请选择 [2] 新建任务。"
+          continue
+        fi
+        printf '\n已有 workspace 列表:\n'
+        local idx=1
+        local t t_port
+        for t in "${tasks[@]}"; do
+          t_port="$(cat "${RUNS_DIR}/${t}/port" 2>/dev/null || printf '-')"
+          printf '  [%d] %-20s (port: %s)\n' "$idx" "$t" "$t_port"
+          idx=$((idx + 1))
+        done
+        local pick=""
+        read -r -p "输入序号或 task_id (回车取消): " pick || continue
+        [[ -z "$pick" ]] && continue
+        if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#tasks[@]} )); then
+          cmd_start "${tasks[$((pick - 1))]}" || true
+        else
+          cmd_start "$pick" || true
+        fi
+        ;;
+      4)
+        cmd_sync || true
+        ;;
+      5)
+        cmd_status || true
+        ;;
+      6)
+        cmd_stop_mitm || true
+        ;;
+      *)
+        printf '无效选项: %s\n' "$choice"
+        ;;
+    esac
+  done
+}
+
+usage() {
+  cat <<'EOF'
+Usage: dsh-sandbox.sh <subcommand> [args...]
+
+Subcommands:
+  menu                                     Interactive startup selection menu
+  start [task_id] [--port N] [-- cmd...]   Start an isolated dsh sandbox (pinned port in 19100-19199)
+  sync                                     Read-only sync ~/.dsh -> base.dsh and reload mitmproxy with in-memory keys
+  status                                   Show mitmproxy status, workspaces, pinned ports, runs, and audit
+  stop-mitm                                Stop mitmproxy and wipe in-memory API keys
+  shell-hook                               Print ~/.bashrc / ~/.zshrc startup hook snippet
+
+Environment variables:
+  DSH_SOURCE_DIR               Source .dsh directory (default: ~/.dsh)
+  DSH_SANDBOX_ROOT             Sandbox state root (default: ~/.dsh-sandbox)
+  DSH_MITM_PORT                mitmproxy listen port (default: 18080)
+  DSH_WEB_HOST                 dsh web bind host inside sandbox (default: 127.0.0.1)
+  DSH_WEB_PORT                 Explicitly pin a specific port for this task
+  DSH_PORT_START               Fixed sandbox port range start (default: 19100)
+  DSH_PORT_END                 Fixed sandbox port range end (default: 19199)
+  DSH_EXTRA_SKIP_DIRS          Extra comma/colon-separated dirs to skip during sync
+  DSH_EXTRA_ALLOWED_HOSTS      Extra comma/colon-separated allowed model API domains
+  DSH_MEM_MAX                  systemd-run MemoryMax (default: 1536M)
+  DSH_CPU_QUOTA                systemd-run CPUQuota (default: 150%)
+  DSH_TASKS_MAX                systemd-run TasksMax (default: 128)
+EOF
+}
+
+main() {
+  local subcmd="${1:-menu}"
+  shift || true
+
+  case "$subcmd" in
+    menu)
+      cmd_menu "$@"
+      ;;
+    start)
+      cmd_start "$@"
+      ;;
+    sync)
+      cmd_sync "$@"
+      ;;
+    status)
+      cmd_status "$@"
+      ;;
+    stop-mitm)
+      cmd_stop_mitm "$@"
+      ;;
+    shell-hook)
+      cmd_shell_hook "$@"
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      log_err "Unknown subcommand: ${subcmd}"
+      usage >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"
