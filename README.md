@@ -46,7 +46,7 @@ dsh-sandbox/
 │   └── socks5_bridge.py             # 零依赖 HTTP-to-SOCKS5 出站代理桥接器
 ├── images/                          # 分层镜像（共享 base / browser 底座 + 5 种标准应用镜像）
 │   ├── base/                        # 公共基础层：Node 22 + Python 3 + ttyd + tmux（无浏览器）
-│   ├── browser/                     # 独立浏览器层（noVNC）：FROM base + Chromium + Xvfb + fluxbox + x11vnc + noVNC
+│   ├── browser/                     # 独立浏览器层（纯浏览器 noVNC，无桌面/WM）：FROM base + Chromium + Xvfb + x11vnc + noVNC
 │   ├── dsh/                         # 轻量 dsh Web 层（无浏览器）：FROM base + @deepseek-ai/dsh
 │   ├── dsh-browser/                 # 默认全功能 dsh + Agent 浏览器（维持现状）：FROM browser + dsh + dsh-ego-browser
 │   ├── codex/                       # 轻量 Codex CLI（ttyd Web 终端）：FROM base + @openai/codex

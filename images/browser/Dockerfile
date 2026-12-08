@@ -3,10 +3,9 @@ FROM ${BASE_IMAGE}
 
 USER root
 
-# Chromium + NSS CA tools + CJK fonts + Xvfb + fluxbox + x11vnc + noVNC (browser Web VNC)
+# Chromium + NSS CA tools + CJK fonts + Xvfb + x11vnc + noVNC (browser-only VNC, no desktop/WM)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
-    fluxbox \
     fonts-liberation \
     fonts-noto-color-emoji \
     fonts-wqy-zenhei \
