@@ -2,22 +2,35 @@
   "name": "dsh-profile-web",
   "private": true,
   "dependencies": {
+    "@deepseek-ai/dsh-tool-subagent": "0.2.2-rc.5",
+    "@michengai/dsh-skills-manager": "1.5.8",
+    "@tt-a1i/archify-dsh": "1.2.0",
     "dsh-context": "0.91.1",
     "dsh-cost-meter": "1.9.106",
-    "dshmarket": "1.86.1",
-    "@michengai/dsh-skills-manager": "1.5.8"
+    "dsh-dont-stop": "0.2.1",
+    "dsh-purge-community": "https://github.com/kingcharleslzy-ai/dsh-purge/releases/latest/download/dsh-purge-community.tgz",
+    "dshmarket": "1.86.1"
   },
   "dsh": {
     "profile": {
       "bundles": [
         "@deepseek-ai/dsh-base",
         "@deepseek-ai/dsh-web-app",
+        "@deepseek-ai/dsh-experimental-voice-input-bundle",
         "@deepseek-ai/dsh-experimental-plugin-market-bundle",
+        "@deepseek-ai/dsh-experimental-auto-review",
+        "@deepseek-ai/dsh-experimental-forge-bundle",
+        "@deepseek-ai/dsh-experimental-inspector-profile",
         "@deepseek-ai/dsh-experimental-session-titles-bundle",
+        "@deepseek-ai/dsh-experimental-badge-skill-bundle",
+        "@deepseek-ai/dsh-client-ui-connectors",
+        "@tt-a1i/archify-dsh",
         "dshmarket",
         "dsh-context",
         "dsh-cost-meter",
-        "@michengai/dsh-skills-manager"
+        "@michengai/dsh-skills-manager",
+        "dsh-dont-stop",
+        "dsh-purge-community"
       ]
     }
   }

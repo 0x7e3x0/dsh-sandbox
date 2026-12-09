@@ -5,9 +5,8 @@ BASE_CFG="/etc/dsh-sandbox/base-config"
 
 mkdir -p "${WEB_PROF}" "${DSH_DIR}/sessions" "${DSH_DIR}/integrations"
 
-if [[ ! -f "${WEB_PROF}/package.json" ]]; then
-  cp /opt/dsh/profile-web/package.json "${WEB_PROF}/package.json"
-fi
+# Always refresh baked-in plugin manifest so image upgrades take effect on restart
+cp /opt/dsh/profile-web/package.json "${WEB_PROF}/package.json"
 if [[ ! -f "${WEB_PROF}/cordis.yml" ]]; then
   cp /opt/dsh/profile-web/cordis.yml "${WEB_PROF}/cordis.yml"
 fi
