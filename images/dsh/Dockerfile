@@ -19,6 +19,7 @@ RUN printf '[]\n' > /opt/dsh/profile-web/cordis.yml \
   && npm cache clean --force
 
 COPY images/dsh/hook.sh /etc/sandbox-profile.d/10-dsh.sh
+COPY images/dsh/skills /opt/dsh/skills
 RUN chmod +x /etc/sandbox-profile.d/10-dsh.sh \
   && mkdir -p /home/node/.dsh \
   && chown -R node:node /home/node

@@ -19,6 +19,17 @@ if [[ -d "${BASE_CFG}/skills" && ! -e "${DSH_DIR}/skills" ]]; then
   cp -a "${BASE_CFG}/skills" "${DSH_DIR}/skills" 2>/dev/null || true
 fi
 
+# Always sync baked-in default skills (e.g. src-vuln-report) into ~/.dsh/skills
+if [[ -d /opt/dsh/skills ]]; then
+  mkdir -p "${DSH_DIR}/skills"
+  for _skill_dir in /opt/dsh/skills/*; do
+    [[ -d "${_skill_dir}" ]] || continue
+    _skill_name="$(basename "${_skill_dir}")"
+    rm -rf "${DSH_DIR}/skills/${_skill_name}"
+    cp -a "${_skill_dir}" "${DSH_DIR}/skills/${_skill_name}"
+  done
+fi
+
 # Materialize a writable shadow host for dsh inside $HOME so plugins like
 # dsh-purge-community can back up & patch target JS files while keeping the
 # container rootfs strictly --read-only.
