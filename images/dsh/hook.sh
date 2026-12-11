@@ -48,10 +48,50 @@ try {
   }
   const body = await res.json();
   const list = Array.isArray(body?.data) ? body.data : [];
-  const ids = [...new Set(list.map((m) => (typeof m?.id === "string" ? m.id.trim() : "")).filter(Boolean))];
-  if (!ids.length) {
+  const allIds = [...new Set(list.map((m) => (typeof m?.id === "string" ? m.id.trim() : "")).filter(Boolean))];
+  if (!allIds.length) {
     console.error(`[dsh-sandbox] WARN: ${modelsUrl} returned 0 models; keeping static config`);
     process.exit(0);
+  }
+
+  // Optional filter via DSH_MODEL_FILTER (comma/space-separated):
+  //   - Positive rules (e.g. "deepseek-*", "openrouter/free", "/^deepseek-v4/") keep matching models
+  //   - Negative rules prefixed with "!" (e.g. "!*:free", "!deepseek-flash") exclude matching models
+  const rawFilter = (process.env.DSH_MODEL_FILTER || "").trim();
+  let ids = allIds;
+  if (rawFilter) {
+    const tokens = rawFilter.split(/[,;\s]+/).map((t) => t.trim()).filter(Boolean);
+    const toMatcher = (pat) => {
+      if (pat.length >= 2 && pat.startsWith("/") && pat.endsWith("/")) {
+        try {
+          const rx = new RegExp(pat.slice(1, -1), "i");
+          return (id) => rx.test(id);
+        } catch {
+          return () => false;
+        }
+      }
+      const escaped = pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+      const rx = new RegExp(`^${escaped}$`, "i");
+      return (id) => rx.test(id);
+    };
+    const includes = [];
+    const excludes = [];
+    for (const tok of tokens) {
+      if (tok.startsWith("!") && tok.length > 1) {
+        excludes.push(toMatcher(tok.slice(1)));
+      } else {
+        includes.push(toMatcher(tok));
+      }
+    }
+    ids = allIds.filter((id) => {
+      if (includes.length && !includes.some((fn) => fn(id))) return false;
+      if (excludes.length && excludes.some((fn) => fn(id))) return false;
+      return true;
+    });
+    if (!ids.length) {
+      console.error(`[dsh-sandbox] WARN: DSH_MODEL_FILTER="${rawFilter}" matched 0/${allIds.length} models; keeping static config`);
+      process.exit(0);
+    }
   }
 
   provider.models = ids.map((id) => ({ id, name: id }));
@@ -64,7 +104,8 @@ try {
   }
 
   fs.writeFileSync(patchPath, YAML.stringify(data), "utf8");
-  console.error(`[dsh-sandbox] Auto-discovered ${ids.length} model(s) from ${modelsUrl}: ${ids.join(", ")}`);
+  const filterNote = rawFilter ? ` (filter="${rawFilter}", total=${allIds.length})` : "";
+  console.error(`[dsh-sandbox] Auto-discovered ${ids.length} model(s) from ${modelsUrl}${filterNote}: ${ids.join(", ")}`);
 } catch (err) {
   console.error(`[dsh-sandbox] WARN: dynamic model discovery skipped (${err?.message || err})`);
 }

@@ -59,6 +59,8 @@ CERTS_DIR="${SANDBOX_ROOT}/certs"
 # Isolated Docker network, image & runtime settings (runsc=gVisor user-space kernel | runc=default)
 DSH_DEFAULT_PROFILE="${DSH_DEFAULT_PROFILE:-dsh-browser}"
 SANDBOX_NEW_API_MODELS="${SANDBOX_NEW_API_MODELS:-deepseek-v4.1-flash}"
+DSH_AUTO_FETCH_MODELS="${DSH_AUTO_FETCH_MODELS:-1}"
+DSH_MODEL_FILTER="${DSH_MODEL_FILTER:-}"
 DSH_BASE_IMAGE="${DSH_BASE_IMAGE:-dsh-sandbox-base:latest}"
 DSH_BROWSER_IMAGE="${DSH_BROWSER_IMAGE:-dsh-sandbox-browser:latest}"
 DSH_DOCKER_IMAGE="${DSH_DOCKER_IMAGE:-dsh-sandbox:latest}"
@@ -174,6 +176,11 @@ ensure_sandbox_env_file() {
 # --- 1. 沙箱专用模型转发 (new-api) ---
 NEW_API_BASE_URL="http://192.168.123.201:3000/v1"
 SANDBOX_NEW_API_MODELS="deepseek-v4.1-flash"
+# 启动时动态拉取 /v1/models 列表 (1=开启自动拉取, 0=仅使用上方静态 SANDBOX_NEW_API_MODELS)
+DSH_AUTO_FETCH_MODELS="1"
+# 动态模型过滤器（逗号分隔，留空加载全部；支持通配符 *、正则 /.../、以及 ! 前缀排除）
+# 示例: DSH_MODEL_FILTER="deepseek-*,!deepseek-flash" 或 DSH_MODEL_FILTER="!*:free"
+DSH_MODEL_FILTER=""
 # 填入真实 API Key 后执行 dsh-sandbox sync 加载进 mitmproxy 内存：
 # NEW_API_API_KEY="sk-your-new-api-token"
 
@@ -1194,6 +1201,8 @@ run_docker_sandbox() {
     -e "DSH_SANDBOX_PORT=${task_port}"
     -e "DSH_SANDBOX_VNC_PORT=$((task_port + 100))"
     -e "DSH_LLM_GW_URL=${llm_gw_url}"
+    -e "DSH_AUTO_FETCH_MODELS=${DSH_AUTO_FETCH_MODELS}"
+    -e "DSH_MODEL_FILTER=${DSH_MODEL_FILTER}"
     -e "DSH_CODEX_MODEL=${DSH_CODEX_MODEL:-${SANDBOX_NEW_API_MODELS%%,*}}"
     -e "HTTP_PROXY=${proxy_url}"
     -e "HTTPS_PROXY=${proxy_url}"
@@ -1464,6 +1473,8 @@ cmd_start() {
         --unit="dsh-sandbox-${unit_safe}" \
         --collect \
         --description="dsh-sandbox background daemon (${task_id}, port ${task_port})" \
+        --setenv="DSH_AUTO_FETCH_MODELS=${DSH_AUTO_FETCH_MODELS}" \
+        --setenv="DSH_MODEL_FILTER=${DSH_MODEL_FILTER}" \
         -p "StandardOutput=append:${log_file}" \
         -p "StandardError=append:${log_file}" \
         -p "KillMode=control-group" \
@@ -2257,6 +2268,8 @@ Environment variables (also configurable in ~/.dsh-sandbox/sandbox.env):
   DSH_MEM_MAX                  Docker container memory limit (default: 1536M)
   DSH_CPU_QUOTA                Docker container CPU quota (default: 150%)
   DSH_TASKS_MAX                Docker container PIDs limit (default: 1024)
+  DSH_AUTO_FETCH_MODELS        Auto-fetch /v1/models on dsh start (default: 1; 0=static)
+  DSH_MODEL_FILTER             Comma-separated model filter globs/regex/!exclude (default: empty=all)
 EOF
 }
 
