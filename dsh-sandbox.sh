@@ -1051,14 +1051,43 @@ cmd_stop() {
 
 cmd_restart() {
   ensure_dirs
-  local task_id="${1:-}"
+  local task_id=""
+  local -a forward_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --model-filter|--profile|-p|--port)
+        if [[ $# -lt 2 ]]; then
+          log_err "$1 requires a value"
+          return 1
+        fi
+        forward_args+=("$1" "$2")
+        shift 2
+        ;;
+      --model-filter=*|--profile=*|--port=*|--fg|--foreground)
+        forward_args+=("$1")
+        shift
+        ;;
+      -*)
+        log_err "Unknown option for restart: $1"
+        return 1
+        ;;
+      *)
+        if [[ -z "$task_id" ]]; then
+          task_id="$1"
+        else
+          forward_args+=("$1")
+        fi
+        shift
+        ;;
+    esac
+  done
   if [[ -z "$task_id" ]]; then
-    log_err "Usage: dsh-sandbox restart <task_id>"
+    log_err "Usage: dsh-sandbox restart <task_id> [--model-filter <expr>]"
     return 1
   fi
   validate_task_id "$task_id"
   cmd_stop "$task_id" || true
-  cmd_start "$task_id"
+  cmd_start "${forward_args[@]}" "$task_id"
 }
 
 cmd_logs() {
@@ -1331,6 +1360,8 @@ cmd_start() {
   local task_id=""
   local task_profile=""
   local requested_port="${DSH_WEB_PORT:-}"
+  local has_model_filter_flag=0
+  local requested_model_filter=""
   local foreground=0
   local is_daemon_worker=0
   local -a extra_cmd=()
@@ -1368,6 +1399,20 @@ cmd_start() {
         ;;
       --port=*)
         requested_port="${1#*=}"
+        shift
+        ;;
+      --model-filter)
+        if [[ $# -lt 2 ]]; then
+          log_err "--model-filter requires a filter expression (or '' / 'all' to clear)"
+          return 1
+        fi
+        has_model_filter_flag=1
+        requested_model_filter="$2"
+        shift 2
+        ;;
+      --model-filter=*)
+        has_model_filter_flag=1
+        requested_model_filter="${1#*=}"
         shift
         ;;
       --)
@@ -1417,6 +1462,19 @@ cmd_start() {
     task_profile="${task_profile:-$DSH_DEFAULT_PROFILE}"
   fi
   printf '%s\n' "$task_profile" > "$profile_file"
+  local model_filter_file="${RUNS_DIR}/${task_id}/model-filter"
+  if [[ "$has_model_filter_flag" -eq 1 ]]; then
+    if [[ -z "$requested_model_filter" || "$requested_model_filter" == "all" || "$requested_model_filter" == "*" ]]; then
+      rm -f "$model_filter_file"
+      DSH_MODEL_FILTER=""
+    else
+      printf '%s\n' "$requested_model_filter" > "$model_filter_file"
+      DSH_MODEL_FILTER="$requested_model_filter"
+    fi
+  elif [[ -r "$model_filter_file" ]]; then
+    DSH_MODEL_FILTER="$(tr -d '\r\n' < "$model_filter_file" 2>/dev/null || true)"
+  fi
+  export DSH_MODEL_FILTER
   if [[ "$task_profile" == "base" ]]; then
     foreground=1
   fi
@@ -1695,8 +1753,11 @@ if runs_dir.exists():
             cname = f"dsh-sandbox-{unit_safe}"
             prof_file = runs_dir / t / "profile"
             prof_name = prof_file.read_text(encoding="utf-8").strip() if prof_file.is_file() else "dsh"
+            mf_file = runs_dir / t / "model-filter"
+            mf_val = mf_file.read_text(encoding="utf-8").strip() if mf_file.is_file() else ""
+            mf_str = f"  [models={mf_val}]" if mf_val else ""
             m_str = f"  [{docker_metrics[cname]}]" if cname in docker_metrics else ""
-            print(f"    - {t:<18} ({prof_name:<6}) port={port_str:<5} [{live_str:<6}]  ({count} item(s)){m_str}")
+            print(f"    - {t:<18} ({prof_name:<6}) port={port_str:<5} [{live_str:<6}]  ({count} item(s)){mf_str}{m_str}")
     else:
         print("    (none)")
 else:
@@ -2234,10 +2295,10 @@ Usage: dsh-sandbox <subcommand> [args...]
 
 Subcommands:
   menu                                              Interactive startup selection menu
-  start [task_id] [--profile dsh-browser|dsh|codex|codex-browser|browser|base] [--port N] [--fg] [-- cmd...]
+  start [task_id] [--profile dsh-browser|dsh|codex|codex-browser|browser|base] [--port N] [--model-filter <expr>] [--fg] [-- cmd...]
                                                     Start a sandbox (Web UI / VNC daemon by default; --fg for foreground)
   stop <task_id>                                    Stop a running sandbox (preserves workspace, home, sessions & pinned port)
-  restart <task_id>                                 Restart an existing sandbox keeping its profile, pinned port, workspace & home
+  restart <task_id> [--model-filter <expr>]         Restart an existing sandbox keeping its profile, pinned port, model filter, workspace & home
   logs <task_id> [lines]                            Show recent logs of a background sandbox
   shell|exec <task_id> [-- cmd...]                  Open an interactive bash shell (or run cmd) inside a running sandbox container
   delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop container, free pinned port & remove all task data)
