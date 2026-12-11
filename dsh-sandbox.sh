@@ -101,7 +101,7 @@ CA_BUNDLE_FILE="${CERTS_DIR}/ca-bundle.pem"
 # 4C8G default per-sandbox Docker cgroup limits
 DSH_MEM_MAX="${DSH_MEM_MAX:-1536M}"
 DSH_CPU_QUOTA="${DSH_CPU_QUOTA:-150%}"
-DSH_TASKS_MAX="${DSH_TASKS_MAX:-256}"
+DSH_TASKS_MAX="${DSH_TASKS_MAX:-1024}"
 
 # Fixed sandbox port range (pinned per task_id in runs/<task_id>/port)
 if [[ -z "${DSH_WEB_HOST:-}" ]]; then
@@ -224,7 +224,7 @@ DSH_EXTRA_SKIP_DIRS=""
 # --- 5. 单沙箱 Docker cgroup 资源限额 ---
 DSH_MEM_MAX="1536M"
 DSH_CPU_QUOTA="150%"
-DSH_TASKS_MAX="256"
+DSH_TASKS_MAX="1024"
 
 # --- 6. Docker 内网桥宿主机 INPUT 防火墙与代理出口黑名单 (Fail-Closed) ---
 DSH_ENFORCE_IPTABLES="1"
@@ -2256,7 +2256,7 @@ Environment variables (also configurable in ~/.dsh-sandbox/sandbox.env):
   DSH_EXTRA_ALLOWED_HOSTS      Extra comma/colon-separated allowed model API domains
   DSH_MEM_MAX                  Docker container memory limit (default: 1536M)
   DSH_CPU_QUOTA                Docker container CPU quota (default: 150%)
-  DSH_TASKS_MAX                Docker container PIDs limit (default: 256)
+  DSH_TASKS_MAX                Docker container PIDs limit (default: 1024)
 EOF
 }
 
