@@ -15,6 +15,62 @@ if [[ -f "${BASE_CFG}/profiles/web/cordis.patch.yml" ]]; then
   cp "${BASE_CFG}/profiles/web/cordis.patch.yml" "${WEB_PROF}/cordis.patch.yml"
 fi
 
+# Dynamically fetch available models from the configured provider (/v1/models)
+# on every startup so new models appear immediately without manual config edits.
+if [[ "${DSH_AUTO_FETCH_MODELS:-1}" != "0" && -f "${WEB_PROF}/cordis.patch.yml" ]]; then
+  node --input-type=module - "${WEB_PROF}/cordis.patch.yml" <<'EOF' || true
+import fs from "node:fs";
+import { createRequire } from "node:module";
+
+const patchPath = process.argv[2];
+const req = createRequire("/opt/dsh/package.json");
+const YAML = req("yaml");
+
+try {
+  const raw = fs.readFileSync(patchPath, "utf8");
+  const data = YAML.parse(raw);
+  if (!Array.isArray(data)) process.exit(0);
+
+  const piAi = data.find((x) => x && typeof x === "object" && x.id === "llm-pi-ai");
+  const provider = piAi?.config?.providers?.["new-api"];
+  const baseUrl = typeof provider?.baseURL === "string" ? provider.baseURL.trim() : "";
+  if (!baseUrl) process.exit(0);
+
+  const modelsUrl = `${baseUrl.replace(/\/+$/, "")}/models`;
+  const apiKey = process.env.NEW_API_API_KEY || "sk-sandbox-models";
+  const res = await fetch(modelsUrl, {
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) {
+    console.error(`[dsh-sandbox] WARN: failed to fetch models from ${modelsUrl}: HTTP ${res.status}`);
+    process.exit(0);
+  }
+  const body = await res.json();
+  const list = Array.isArray(body?.data) ? body.data : [];
+  const ids = [...new Set(list.map((m) => (typeof m?.id === "string" ? m.id.trim() : "")).filter(Boolean))];
+  if (!ids.length) {
+    console.error(`[dsh-sandbox] WARN: ${modelsUrl} returned 0 models; keeping static config`);
+    process.exit(0);
+  }
+
+  provider.models = ids.map((id) => ({ id, name: id }));
+
+  const defEntry = data.find((x) => x && typeof x === "object" && x.id === "agent-default-model");
+  if (defEntry?.config && defEntry.config.provider === "new-api") {
+    if (!ids.includes(defEntry.config.model)) {
+      defEntry.config.model = ids[0];
+    }
+  }
+
+  fs.writeFileSync(patchPath, YAML.stringify(data), "utf8");
+  console.error(`[dsh-sandbox] Auto-discovered ${ids.length} model(s) from ${modelsUrl}: ${ids.join(", ")}`);
+} catch (err) {
+  console.error(`[dsh-sandbox] WARN: dynamic model discovery skipped (${err?.message || err})`);
+}
+EOF
+fi
+
 if [[ -d "${BASE_CFG}/skills" && ! -e "${DSH_DIR}/skills" ]]; then
   cp -a "${BASE_CFG}/skills" "${DSH_DIR}/skills" 2>/dev/null || true
 fi
