@@ -102,6 +102,7 @@ CA_BUNDLE_FILE="${CERTS_DIR}/ca-bundle.pem"
 
 # 4C8G default per-sandbox Docker cgroup limits
 DSH_MEM_MAX="${DSH_MEM_MAX:-1536M}"
+DSH_NODE_MAX_OLD_SPACE="${DSH_NODE_MAX_OLD_SPACE:-1152}"
 DSH_CPU_QUOTA="${DSH_CPU_QUOTA:-150%}"
 DSH_TASKS_MAX="${DSH_TASKS_MAX:-1024}"
 
@@ -230,6 +231,7 @@ DSH_EXTRA_SKIP_DIRS=""
 
 # --- 5. 单沙箱 Docker cgroup 资源限额 ---
 DSH_MEM_MAX="1536M"
+DSH_NODE_MAX_OLD_SPACE="1152"
 DSH_CPU_QUOTA="150%"
 DSH_TASKS_MAX="1024"
 
@@ -1192,7 +1194,6 @@ run_docker_sandbox() {
   docker rm -f "$cname" >/dev/null 2>&1 || true
 
   local -a docker_args=(
-    --rm
     --read-only
     --name "$cname"
     --hostname "sandbox-${unit_safe}"
@@ -1232,6 +1233,7 @@ run_docker_sandbox() {
     -e "DSH_LLM_GW_URL=${llm_gw_url}"
     -e "DSH_AUTO_FETCH_MODELS=${DSH_AUTO_FETCH_MODELS}"
     -e "DSH_MODEL_FILTER=${DSH_MODEL_FILTER}"
+    -e "NODE_OPTIONS=--max-old-space-size=${DSH_NODE_MAX_OLD_SPACE}"
     -e "DSH_CODEX_MODEL=${DSH_CODEX_MODEL:-${SANDBOX_NEW_API_MODELS%%,*}}"
     -e "HTTP_PROXY=${proxy_url}"
     -e "HTTPS_PROXY=${proxy_url}"
@@ -1283,7 +1285,7 @@ run_docker_sandbox() {
   if [[ ${#extra_cmd[@]} -gt 0 || "$task_profile" == "base" ]]; then
     local -a tty_flags=(-i)
     [[ -t 0 ]] && tty_flags+=(-t)
-    docker run "${tty_flags[@]}" "${docker_args[@]}" "$task_image" "${extra_cmd[@]}"
+    docker run --rm "${tty_flags[@]}" "${docker_args[@]}" "$task_image" "${extra_cmd[@]}"
     local rc=$?
   else
     # Run Web UI container (dsh / codex / unsafe) detached on --internal bridge, start TCP forwarder, capture auth URL
@@ -1342,7 +1344,19 @@ try:
 except (KeyboardInterrupt, BrokenPipeError):
     pass
 ' "$ACTIVE_AUTH_URL_FILE" "$ACTIVE_VNC_URL_FILE" "$DSH_WEB_HOST" "$task_profile"
-      rc="${PIPESTATUS[0]}"
+      # Retrieve the real container exit code (not docker logs EOF=0) so systemd
+      # Restart=on-failure automatically recovers from V8 OOM (134) / cgroup OOM (137).
+      local c_exit="" c_oom=""
+      c_exit="$(docker wait "$cname" 2>/dev/null | tr -d '[:space:]' || true)"
+      c_oom="$(docker inspect -f '{{.State.OOMKilled}}' "$cname" 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ "$c_oom" == "true" ]]; then
+        rc=137
+        log_warn "Container '${cname}' was OOMKilled (rc=137)."
+      elif [[ "$c_exit" =~ ^[0-9]+$ ]]; then
+        rc="$c_exit"
+      else
+        rc="${PIPESTATUS[0]}"
+      fi
     fi
   fi
   set -e
@@ -1536,6 +1550,10 @@ cmd_start() {
         -p "StandardOutput=append:${log_file}" \
         -p "StandardError=append:${log_file}" \
         -p "KillMode=control-group" \
+        -p "Restart=on-failure" \
+        -p "RestartSec=5" \
+        -p "StartLimitBurst=5" \
+        -p "StartLimitIntervalSec=120" \
         -E "DSH_WEB_HOST=${DSH_WEB_HOST}" \
         -E "DSH_ENFORCE_IPTABLES=${DSH_ENFORCE_IPTABLES}" \
         -E "DSH_MITM_PORT=${MITM_PORT}" \
