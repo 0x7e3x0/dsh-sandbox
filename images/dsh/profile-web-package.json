@@ -2,7 +2,7 @@
   "name": "dsh-profile-web",
   "private": true,
   "dependencies": {
-    "@deepseek-ai/dsh-tool-subagent": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tool-subagent": "0.3.0-rc.4",
     "@michengai/dsh-skills-manager": "1.5.8",
     "@tt-a1i/archify-dsh": "1.2.0",
     "dsh-context": "0.91.1",

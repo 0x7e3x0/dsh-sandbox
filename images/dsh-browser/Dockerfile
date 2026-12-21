@@ -3,7 +3,7 @@ FROM ${BASE_IMAGE}
 
 USER root
 
-ARG DSH_VERSION=0.2.3-alpha.4
+ARG DSH_VERSION=0.3.0-rc.4
 WORKDIR /opt/dsh
 RUN npm init -y >/dev/null \
   && npm install --no-audit --no-fund "@deepseek-ai/dsh@${DSH_VERSION}" \

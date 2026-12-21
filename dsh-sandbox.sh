@@ -1065,7 +1065,7 @@ cmd_restart() {
         forward_args+=("$1" "$2")
         shift 2
         ;;
-      --model-filter=*|--profile=*|--port=*|--fg|--foreground)
+      --model-filter=*|--profile=*|--port=*|--fg|--foreground|--allow-root|--no-allow-root)
         forward_args+=("$1")
         shift
         ;;
@@ -1193,13 +1193,16 @@ run_docker_sandbox() {
 
   docker rm -f "$cname" >/dev/null 2>&1 || true
 
+  local allow_root="0"
+  if [[ "${DSH_TASK_ALLOW_ROOT:-0}" == "1" ]] || [[ -r "${RUNS_DIR}/${task_id}/allow-root" && "$(tr -d '[:space:]' < "${RUNS_DIR}/${task_id}/allow-root" 2>/dev/null || true)" == "1" ]]; then
+    allow_root="1"
+  fi
+
   local -a docker_args=(
-    --read-only
     --name "$cname"
     --hostname "sandbox-${unit_safe}"
     --network "$DSH_DOCKER_NET"
     --cap-drop=ALL
-    --security-opt no-new-privileges:true
     --memory "$docker_mem"
     --cpus "$docker_cpus"
     --pids-limit "$DSH_TASKS_MAX"
@@ -1210,6 +1213,30 @@ run_docker_sandbox() {
     -v "${EPHEMERAL_DSH}:/etc/dsh-sandbox/base-config:ro"
     -v "${workspace_dir}:/workspace:rw"
   )
+  if [[ "$allow_root" == "1" ]]; then
+    local apt_proxy_conf="${CERTS_DIR}/apt-proxy.conf"
+    cat > "$apt_proxy_conf" <<EOF
+Acquire::http::Proxy "${proxy_url}";
+Acquire::https::Proxy "${proxy_url}";
+Acquire::https::CaInfo "${ca_in_sandbox}";
+EOF
+    docker_args+=(
+      --user 0:0
+      --cap-add=CHOWN
+      --cap-add=DAC_OVERRIDE
+      --cap-add=FOWNER
+      --cap-add=FSETID
+      --cap-add=SETGID
+      --cap-add=SETUID
+      -e "DEBIAN_FRONTEND=noninteractive"
+      -v "${apt_proxy_conf}:/etc/apt/apt.conf.d/99sandbox-proxy:ro"
+    )
+  else
+    docker_args+=(
+      --read-only
+      --security-opt no-new-privileges:true
+    )
+  fi
   if [[ -n "${DSH_DOCKER_RUNTIME:-}" ]]; then
     docker_args=(--runtime "$DSH_DOCKER_RUNTIME" "${docker_args[@]}")
   fi
@@ -1273,7 +1300,11 @@ run_docker_sandbox() {
     docker_args+=(-e "${v}=${placeholder}")
   done
 
-  log_info "Runtime:   Docker (profile=${task_profile}, image=${task_image}, runtime=${DSH_DOCKER_RUNTIME:-runc}, read-only, --internal ${DSH_DOCKER_BRIDGE}, icc=false, cap-drop=ALL)"
+  local root_label="read-only, cap-drop=ALL"
+  if [[ "$allow_root" == "1" ]]; then
+    root_label="ROOT(rw rootfs, minimal pkg caps)"
+  fi
+  log_info "Runtime:   Docker (profile=${task_profile}, image=${task_image}, runtime=${DSH_DOCKER_RUNTIME:-runc}, ${root_label}, --internal ${DSH_DOCKER_BRIDGE}, icc=false)"
   if [[ "$task_profile" != "base" ]]; then
     log_info "Web UI:    http://${DSH_WEB_HOST}:${task_port} (pinned in runs/${task_id}/port; pool ${DSH_PORT_START}-${DSH_PORT_END})"
   fi
@@ -1376,6 +1407,8 @@ cmd_start() {
   local requested_port="${DSH_WEB_PORT:-}"
   local has_model_filter_flag=0
   local requested_model_filter=""
+  local has_allow_root_flag=0
+  local requested_allow_root=0
   local foreground=0
   local is_daemon_worker=0
   local -a extra_cmd=()
@@ -1427,6 +1460,16 @@ cmd_start() {
       --model-filter=*)
         has_model_filter_flag=1
         requested_model_filter="${1#*=}"
+        shift
+        ;;
+      --allow-root)
+        has_allow_root_flag=1
+        requested_allow_root=1
+        shift
+        ;;
+      --no-allow-root)
+        has_allow_root_flag=1
+        requested_allow_root=0
         shift
         ;;
       --)
@@ -1489,6 +1532,21 @@ cmd_start() {
     DSH_MODEL_FILTER="$(tr -d '\r\n' < "$model_filter_file" 2>/dev/null || true)"
   fi
   export DSH_MODEL_FILTER
+
+  local allow_root_file="${RUNS_DIR}/${task_id}/allow-root"
+  DSH_TASK_ALLOW_ROOT="0"
+  if [[ "$has_allow_root_flag" -eq 1 ]]; then
+    if [[ "$requested_allow_root" -eq 1 ]]; then
+      printf '1\n' > "$allow_root_file"
+      DSH_TASK_ALLOW_ROOT="1"
+    else
+      rm -f "$allow_root_file"
+      DSH_TASK_ALLOW_ROOT="0"
+    fi
+  elif [[ -r "$allow_root_file" && "$(tr -d '[:space:]' < "$allow_root_file" 2>/dev/null || true)" == "1" ]]; then
+    DSH_TASK_ALLOW_ROOT="1"
+  fi
+  export DSH_TASK_ALLOW_ROOT
   if [[ "$task_profile" == "base" ]]; then
     foreground=1
   fi
@@ -1547,6 +1605,7 @@ cmd_start() {
         --description="dsh-sandbox background daemon (${task_id}, port ${task_port})" \
         --setenv="DSH_AUTO_FETCH_MODELS=${DSH_AUTO_FETCH_MODELS}" \
         --setenv="DSH_MODEL_FILTER=${DSH_MODEL_FILTER}" \
+        --setenv="DSH_TASK_ALLOW_ROOT=${DSH_TASK_ALLOW_ROOT}" \
         -p "StandardOutput=append:${log_file}" \
         -p "StandardError=append:${log_file}" \
         -p "KillMode=control-group" \
@@ -1622,6 +1681,9 @@ cmd_shell() {
 
   local -a tty_flags=(-i)
   [[ -t 0 ]] && tty_flags+=(-t)
+  if [[ -r "${RUNS_DIR}/${task_id}/allow-root" && "$(tr -d '[:space:]' < "${RUNS_DIR}/${task_id}/allow-root" 2>/dev/null || true)" == "1" ]]; then
+    tty_flags+=(-u 0)
+  fi
   if [[ $# -gt 0 ]]; then
     docker exec "${tty_flags[@]}" "$cname" "$@"
   else
@@ -1774,8 +1836,10 @@ if runs_dir.exists():
             mf_file = runs_dir / t / "model-filter"
             mf_val = mf_file.read_text(encoding="utf-8").strip() if mf_file.is_file() else ""
             mf_str = f"  [models={mf_val}]" if mf_val else ""
+            ar_file = runs_dir / t / "allow-root"
+            ar_str = "  [ROOT]" if (ar_file.is_file() and ar_file.read_text(encoding="utf-8").strip() == "1") else ""
             m_str = f"  [{docker_metrics[cname]}]" if cname in docker_metrics else ""
-            print(f"    - {t:<18} ({prof_name:<6}) port={port_str:<5} [{live_str:<6}]  ({count} item(s)){mf_str}{m_str}")
+            print(f"    - {t:<18} ({prof_name:<6}) port={port_str:<5} [{live_str:<6}]  ({count} item(s)){ar_str}{mf_str}{m_str}")
     else:
         print("    (none)")
 else:
@@ -1984,7 +2048,12 @@ cmd_delete() {
     [[ -e "$eph_left" ]] || continue
     rm -rf "$eph_left" 2>/dev/null || true
   done
-  rm -rf "$task_dir"
+  if ! rm -rf "$task_dir" 2>/dev/null; then
+    # If --allow-root created root-owned files in workspace/home, clean them inside a helper container
+    docker run --rm --user 0:0 -v "${task_dir}:/cleanup" --entrypoint /bin/sh "$DSH_BASE_IMAGE" \
+      -c 'rm -rf /cleanup/* /cleanup/.[!.]* /cleanup/..?* 2>/dev/null || true' >/dev/null 2>&1 || true
+    rm -rf "$task_dir"
+  fi
   append_run_record "delete" "$task_id" "$$" "${task_dir}/workspace" "" "false" "0" "${task_port/-/}" || true
   log_info "Deleted sandbox '${task_id}' (released port ${task_port} and removed ${task_dir})."
 }
@@ -2313,10 +2382,11 @@ Usage: dsh-sandbox <subcommand> [args...]
 
 Subcommands:
   menu                                              Interactive startup selection menu
-  start [task_id] [--profile dsh-browser|dsh|codex|codex-browser|browser|base] [--port N] [--model-filter <expr>] [--fg] [-- cmd...]
-                                                    Start a sandbox (Web UI / VNC daemon by default; --fg for foreground)
+  start [task_id] [--profile dsh-browser|dsh|codex|codex-browser|browser|base] [--port N] [--model-filter <expr>] [--allow-root|--no-allow-root] [--fg] [-- cmd...]
+                                                    Start a sandbox (Web UI / VNC daemon by default; --allow-root enables container root + rw rootfs for apt/gcc)
   stop <task_id>                                    Stop a running sandbox (preserves workspace, home, sessions & pinned port)
-  restart <task_id> [--model-filter <expr>]         Restart an existing sandbox keeping its profile, pinned port, model filter, workspace & home
+  restart <task_id> [--model-filter <expr>] [--allow-root|--no-allow-root]
+                                                    Restart an existing sandbox keeping its profile, pinned port, model filter, root toggle, workspace & home
   logs <task_id> [lines]                            Show recent logs of a background sandbox
   shell|exec <task_id> [-- cmd...]                  Open an interactive bash shell (or run cmd) inside a running sandbox container
   delete|rm [-f|--force] <task_id>                  Delete a sandbox task (stop container, free pinned port & remove all task data)
